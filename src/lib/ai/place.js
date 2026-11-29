@@ -6,7 +6,7 @@ import { liveNoteById } from '../store.js'
 import { searchNotes, noteText, blockText as flatBlock, noteBrief } from '../retrieve.js'
 import { chat, pickJson } from './client.js'
 import { arr, str, secTitle, SECTIONS, qaHalf } from './schema.js'
-import { dupCandidates, pairScore, flatOf } from './block-edit.js'
+import { dupCandidates, pairScore, flatOf, abbrOf, abbrFloor } from './block-edit.js'
 
 const MAX_CANDS = 3
 const PACK_BUDGET = 2600
@@ -55,7 +55,7 @@ const JUDGE_SYSTEM = `你在校对一个人的数据分析面试知识库。用�
 
 判断 A（查重）：新块和候选笔记里已有的块，是不是在讲同一件事。
 - same：同一件事，只是措辞不同。例：「按 99.5% 分位缩尾」和「对极端值做截断」是同一件事；「σ² 越大样本越多」和「方差决定样本量」也是。
-- part：有重叠，但新块确实多说了东西——该并进那一块，而不是在它旁边再加一块。
+- part：有重叠，但新块确实多说了东西——该并进那一块，而不是在它旁边再加一块。补英文全称、补别名（ATT 也叫 ATET）、给同一批术语再补一句解释，都算 part，不算 diff。
 - diff：两件事。diff 的那条不要输出。
 
 判断 B（落点）：这批新块最该写进候选里的哪一篇。
@@ -67,14 +67,17 @@ const JUDGE_SYSTEM = `你在校对一个人的数据分析面试知识库。用�
 {"dup":[{"n":1,"c":2,"v":"same","why":"12字以内"}],"place":{"noteId":"...","why":"20字以内"}}
 n 是新块编号（N 后面的数），c 是候选编号（C 后面的数）。没把握的别硬判，宁可不输出那一条。`
 
-// 模型判完要落到具体块上：让它再报块 id 等于多一个出错点，直接在那一篇里找最像的
-function closestIn(note, flat) {
+// 模型判完要落到具体块上：让它再报块 id 等于多一个出错点，直接在那一篇里找最像的。
+// 找的时候也用缩写信号：模型说「这是在讲 ATE/ATT/CATE」，那篇里写着这三个缩写的那一块
+// 才是它的落点，纯字面相似度这时候几乎全为 0
+function closestIn(note, flat, block) {
   let best = null
+  const abbr = block ? abbrOf(block) : null
   for (const b of note?.blocks || []) {
     if (b.type === 'heading') continue
     const t = flatOf(b)
     if (!t) continue
-    const sim = pairScore(flat, t)
+    const sim = Math.max(pairScore(flat, t), abbrFloor(abbr, abbrOf(b)))
     if (!best || sim > best.sim) best = { block: b, sim }
   }
   return best
@@ -135,7 +138,7 @@ export async function reviewWrite({ blocks, chosenId = '', cfg, signal } = {}) {
     const v = str(row.v)
     if (v !== 'same' && v !== 'part') continue
     const note = liveNoteById(cand.id)
-    const hit = note ? closestIn(note, flatOf(block)) : null
+    const hit = note ? closestIn(note, flatOf(block), block) : null
     dup.push({
       i,
       block,
@@ -166,6 +169,16 @@ export function sameIssue(dups, chosenId = '') {
     ? `\n那些内容不在这次的目标笔记里：先把 noteId 指到《${other.note.title}》，再用 mode=edit 落在已有那块上（op=replace 改写那句、op=insert 在这块后面补一小块）。`
     : '\n改成 mode=edit 落在已有那块上：段落放错用 op=move，说法要更新用 op=replace 给全改写后的整块，确实要多说一层就用 op=insert 在这块后面补一小块，别把已有的句子再抄一遍。'
   return `库里已经有同一件事了，换个说法再写一遍就是重复：\n${rows.join('\n')}\n${tail}`
+}
+
+// 部分重叠：内容不重复，但落点错了——这几块讲的正是那一块往下该说的东西，
+// 在段尾再码一堆，读的人要自己拼。这里把块 id 直接给出来，不用再 read_note 一轮
+export function partIssue(hits, note) {
+  const rows = hits.map((d) => {
+    const at = d.old?.id ? `[#${d.old.id}]「${labelOf(d.old)}」` : `这篇里已有的一块「${labelOf(d.old)}」`
+    return `- 新块 N${d.i + 1}「${labelOf(d.block)}」接在${at}后面${d.why ? `（${d.why}）` : ''}`
+  })
+  return `这几块不是新东西，是在《${note.title}》已有的内容上往下说一层。现在这么写，它们会落到段尾，原文和补充之间隔着好几块，读的人要自己拼。\n${rows.join('\n')}\n改成 mode=edit，用 op=insert 一块一块挂在上面那些块后面（afterBlockId 填 [#] 里的 id；要连挂几块就一条接一条，每条接在上一块自己的 id 后面）。确实是这篇从没写过的新主题才用 mode=exist。`
 }
 
 /**

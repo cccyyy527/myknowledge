@@ -74,6 +74,16 @@ function relocate(blocks, blockId, section) {
   return { old, moved }
 }
 
+// 新块插在哪：section 字段和数组位置必须对得上，因为渲染是按位置分组的。
+// 一张「高频问法」的卡被插在「核心结论」中间，section 写着 qa，界面上却长在 core 里
+function placeNew(blocks, section, anchorAt) {
+  const range = secRanges(blocks).find((r) => r.id === section)
+  if (!range) return typeof anchorAt === 'number' && anchorAt >= 0 ? anchorAt + 1 : blocks.length
+  // 锚点本来就在这一段：紧跟锚点走，读起来还是「原块 → 补充」
+  if (typeof anchorAt === 'number' && anchorAt >= range.start && anchorAt < range.end) return anchorAt + 1
+  return range.end
+}
+
 // 算出改动后的块数组，原笔记不动；改不动的写进 skipped 让模型/用户知道
 export function planEdits(note, edits) {
   const blocks = (note.blocks || []).map((b) => ({ ...b }))
@@ -115,7 +125,7 @@ export function planEdits(note, edits) {
       continue
     }
     if (op === 'insert') {
-      blocks.splice(at + 1, 0, nb)
+      blocks.splice(placeNew(blocks, nb.section, at), 0, nb)
       changed.push({ op, blockId: nb.id, afterBlockId: old.id, before: null, after: nb, why: str(raw.why) })
       continue
     }
@@ -143,7 +153,9 @@ export function applyChanges(note, changes) {
       if (at >= 0) blocks.splice(at, 1)
     } else if (c.op === 'insert') {
       const at = blocks.findIndex((b) => b.id === c.afterBlockId)
-      if (at >= 0) blocks.splice(at + 1, 0, { ...c.after })
+      // 撤销要跟写入时同一个位置，否则「撤销」反而把块搬到别处
+      const put = placeNew(blocks, c.after?.section, at)
+      blocks.splice(put, 0, { ...c.after })
     } else if (c.op === 'move') {
       const to = c.after?.section
       if (to) relocate(blocks, c.blockId, to)
@@ -236,6 +248,31 @@ export function pairScore(a, b) {
   return shared >= 2 ? Math.min(0.79, sim + 0.15) : sim
 }
 
+// 块里出现的全大写缩写（ATE / ATT / CATE 这种）：同一批术语反复出现，是这个主题最硬的指纹。
+// 字面 bigram 对「公式化写法 → 散文式解释」这种补充完全失效（实测只有 .05），
+// 而这类补充恰恰是最该并进已有块的情况——必须另给一个信号，否则它连候选都进不了
+export const abbrOf = (b) => {
+  const raw = [b.text, b.question, b.answer, b.term, (b.items || []).join(' '), (b.rows || []).map((r) => `${r.k}${r.a}${r.b}`).join(' ')]
+    .filter(Boolean)
+    .join(' ')
+  const set = new Set()
+  for (const m of raw.match(/[A-Za-z][A-Za-z0-9]{1,7}/g) || []) {
+    if (m === m.toUpperCase()) set.add(m)
+  }
+  return set
+}
+
+// 缩写重合给的相似度下限：封在 0.55，只够「值得让模型看一眼」，绝不够判成硬重复——
+// 共享 ATE / ATT 只说明话题相同，不说明内容重复
+export function abbrFloor(a, b) {
+  if (!a || !b) return 0
+  let shared = 0
+  for (const x of a) if (b.has(x)) shared++
+  if (shared < 2) return 0
+  return 0.4 + Math.min(0.15, 0.05 * (shared - 1))
+}
+
+
 export function alikeBody(a, b) {
   return coverOf(a, b) >= SIM_SURE
 }
@@ -260,21 +297,26 @@ const labelOf = (b) => {
 export function dupCandidates(note, blocks, skipIds = []) {
   const pool = (note?.blocks || [])
     .filter((b) => b.type !== 'heading' && !skipIds.includes(b.id))
-    .map((b) => ({ b, t: flatOf(b) }))
+    .map((b) => ({ b, t: flatOf(b), abbr: abbrOf(b) }))
     .filter((x) => x.t)
   const seen = []
   const hits = []
   arr(blocks).forEach((block, i) => {
     const t = flatOf(block)
     if (!t) return
+    const abbr = abbrOf(block)
     let best = null
     for (const [list, batch] of [
       [pool, false],
       [seen, true],
     ]) {
       for (const e of list) {
-        const sim = pairScore(t, e.t)
-        if (sim >= SIM_NEAR && (!best || sim > best.sim)) best = { sim, block: e.b, batch }
+        const sim = Math.max(pairScore(t, e.t), abbrFloor(abbr, e.abbr))
+        if (sim < SIM_NEAR) continue
+        // 同一批里的兄弟块只在明显更像时才顶掉原笔记里的块：同批块还没落库、没有 id，
+        // 打回话术里指向它，模型没法拿它当 afterBlockId
+        if (batch && best && !best.batch && sim < best.sim + 0.08) continue
+        if (!best || sim > best.sim) best = { sim, block: e.b, batch }
       }
     }
     if (best) {
@@ -287,7 +329,7 @@ export function dupCandidates(note, blocks, skipIds = []) {
         sim: best.sim,
       })
     }
-    seen.push({ b: block, t })
+    seen.push({ b: block, t, abbr })
   })
   return hits
 }

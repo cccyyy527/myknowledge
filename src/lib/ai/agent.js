@@ -13,7 +13,7 @@ import {
   qaHalf,
 } from './schema.js'
 import { planEdits, dupBlocks, dupIssue } from './block-edit.js'
-import { reviewWrite, sameIssue, writeChecks } from './place.js'
+import { reviewWrite, sameIssue, partIssue, writeChecks } from './place.js'
 import { topicCatalog, topicExists, fallbackTopicId } from './topics.js'
 import { trimHistory } from './ask.js'
 import { systemFor } from './skills/index.js'
@@ -407,8 +407,20 @@ async function runTool(ctx, call) {
         summary: `🗂 打回：库里已有同一件事（${same.length} 处）`,
       }
     }
-    // 只是部分重叠：不拦，写在面板上让人自己决定要不要合并
+    // 部分重叠：内容不重复，但落点错了——那几块正是已有那一块往下该说的话。
+    // 以前只写进面板当提示，模型和用户都容易直接点「采用」，于是原块旁边又多堆四块。
+    // 打回一次，把块 id 直接给出来，让它用 op=insert 挂上去
     const soft = review.dup.filter((x) => x.v === 'part')
+    const inNote = targetId ? soft.filter((x) => x.note?.id === targetId && x.old) : []
+    const pkey = `${targetId || 'new'}-part`
+    // 只打回一次：模型第二次仍然这样提，说明它认定这些是新主题，再拦下去是拿程序盖过判断
+    if (inNote.length && !ctx.partDone.has(pkey)) {
+      ctx.partDone.add(pkey)
+      return {
+        content: partIssue(inNote, oldNote),
+        summary: `🗂 打回：${inNote.length} 块该并进已有块`,
+      }
+    }
     // 程序检索出来的「更像该写进去的那篇」：和模型选的不一样才拿出来说
     const better =
       review.place && review.place.noteId && review.place.noteId !== targetId
@@ -521,6 +533,8 @@ export async function agentRun({
     cfg: conf,
     signal,
     bounceBy: new Map(),
+    // 「这几块该并进已有块」只提醒一次：模型坚持不改，就是要它自己担这个判断
+    partDone: new Set(),
   }
   // 思考开关一旦降级或这一轮没产出思考内容，后面就一路关着：历史里的 assistant 消息已经
   // 缺 reasoning_content，DeepSeek 在思考模式下会因此直接 400，补不回来了

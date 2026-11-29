@@ -20,12 +20,17 @@ export const BLOCK_SPEC = `
 - comparison  { left, right, rows:[{k,a,b}] }   对比卡：左右两个方案 + 对比行
 - qa          { question, answer }              问答卡：面试官原话 + 你的答法
 - pitfall     { text, cause, avoid }            坑卡：现象 / 原因 / 怎么避免
-- steps       { text, items:[...] }             步骤卡
+- steps       { text, items:[...] }             步骤卡（text 是这组步骤叫什么）
 - callout     { tone:'tip'|'warn', text }       提示卡
-- bulletList  { items:[...] }                   列表
+- bulletList  { text, items:[...] }             列表（text 是这组条目在讲什么，三条以上必填）
+- heading     { level:3, text }                 小标题：一段里确实装着几件事时，给其中一组起个名字
 - code        { text }                          代码
 - todo        { text }                          还没查清的占位
-不要输出 heading 块，段落由程序按 section 字段自动生成。
+**不要用 heading 冒充段落标题。** 五个大段（核心结论 / 推导 / 高频问法 / 我踩过的坑 / 待补）由程序按 section 字段自动生成，模型只准输出 level 3 的小标题。
+
+**bulletList 的 text 三条以上必填。** 一组并列条目摆在页面上，读者得先知道这组在讲什么，否则就是一坨从中间开始的列表。text 是那行小标题（「同质其实有两种含义」「两条估计路线的代价」），items 才是条目本身。没有名字的列表说明这组话还没想清楚要说什么 —— 先想清楚，再写。
+
+**什么时候该起小标题：** 一段里确实装着两件以上的事、而且每件事底下还有好几块，才起。判据不是块数，是「这几块合起来在讲一件事、跟上下那几块讲的不是同一件」。给一件事起标题是废话；把一件事硬拆成两个小标题是割裂。这一层是给读者的路标，不是目录。
 
 **formula 的 title 必填。** 一条公式摆在页面上，读者第一眼要能知道它在算什么——title 就是那行小标题（「ATE 按处理状态加权」「CUPED 的方差缩减比例」）。text 讲变量和前提，不能拿它代替 title：只给 latex 是一堵墙，读者得自己反推这条式子在算啥。
 
@@ -87,6 +92,7 @@ export const VALID = new Set([
   'steps',
   'callout',
   'bulletList',
+  'heading',
   'code',
   'todo',
 ])
@@ -128,6 +134,11 @@ export function normalizeBlocks(list) {
     } else if (type === 'callout') {
       b.tone = raw.tone === 'warn' ? 'warn' : 'tip'
       b.text = stripMark(raw.text)
+    } else if (type === 'heading') {
+      // 段落标题由程序按 section 生成；模型给的 heading 一律当小标题，level 永远写 3，
+      // 免得它自己插一个 level 2 把五段骨架顶掉
+      b.level = 3
+      b.text = stripMark(raw.text)
     } else b.text = stripMark(raw.text)
 
     const blank =
@@ -139,7 +150,9 @@ export function normalizeBlocks(list) {
             ? !b.term && !b.text
             : type === 'comparison'
               ? !b.rows.length
-              : !(b.items ? b.items.join('') : b.text || b.latex)
+              : type === 'heading'
+                ? !b.text
+                : !(b.items ? b.items.join('') : b.text || b.latex)
     if (!blank) out.push(b)
   }
   return out
@@ -149,7 +162,7 @@ export function normalizeBlocks(list) {
 // 容易图省事把整条答案都标成 qa，落库后那篇笔记就只剩一堆问答卡、断言和推导全没归位。
 // 判据：全塞进 qa、且真写成问答卡的不到一半 —— 这就是没按语义归位。
 export function sectionDumpIssue(blocks) {
-  const list = arr(blocks)
+  const list = arr(blocks).filter((b) => b.type !== 'heading')
   if (list.length < 2) return ''
   const problems = []
   if (list.every((b) => (b.section || 'core') === 'qa')) {
@@ -209,6 +222,14 @@ export const formulaBare = (b) => b?.type === 'formula' && !str(b.title)
 export const FORMULA_BARE =
   '公式缺 title：读者看到一个式子，不知道它在算什么。补一行「这条公式在算什么」（例如「ATE 按处理状态加权」），不是把 text 里的变量解释搬上来。'
 
+// 没名字的列表：三条以上的并列条目堆在页面上，读者不知道这组在讲什么。
+// 两条以内一眼能看完，不逼它起名；三条以上就该有个说法了
+export const listBare = (b) =>
+  b?.type === 'bulletList' && arr(b.items).length >= 3 && !str(b.text)
+
+export const LIST_BARE =
+  '列表缺 text：三条以上的条目摆在页面上，读者不知道这组在讲什么，只会看到一坨从中间开始的列表。补一行「这组在讲什么」（例如「同质其实有两种含义」）；这一步补不出来，说明这几条本来就不是一组，该拆成别的块。'
+
 
 // 与 BLOCK_SPEC 一一对应：这里只列字段名，怎么填靠 system 里那段说明
 export const BLOCK_ARG = {
@@ -216,6 +237,7 @@ export const BLOCK_ARG = {
   description: '改完的块内容：type 必填，其余字段按块类型规范给',
   properties: {
     type: { type: 'string', enum: [...VALID] },
+    level: { type: 'number', description: 'heading 用，固定填 3；段落级标题由程序生成，不用管' },
     text: { type: 'string' },
     term: { type: 'string' },
     title: { type: 'string', description: 'formula 必填：一句话说这条公式在算什么（会渲染成式子下面的小标题）' },
@@ -260,7 +282,15 @@ export function assembleBlocks(blocks) {
     // 空段落不生成标题：留着只有一行空 heading，读起来像没写完
     if (!items.length) continue
     out.push({ id: hid(), type: 'heading', level: 2, text: sec.title })
-    for (const b of items) out.push({ id: hid(), ...stripSection(b) })
+    for (let j = 0; j < items.length; j++) {
+      const b = items[j]
+      // 小标题后面直接接另一个标题（或到头了）就是空的：那种标题只会让页面断成两截
+      if (b.type === 'heading') {
+        const next = items[j + 1]
+        if (!next || next.type === 'heading') continue
+      }
+      out.push({ id: hid(), ...stripSection(b) })
+    }
   }
   return out
 }

@@ -17,6 +17,8 @@ import {
   qaHalf,
   formulaBare,
   FORMULA_BARE,
+  listBare,
+  LIST_BARE,
   BLOCK_ARG,
   AFTER_ARG,
   OUTSIDE_ARG,
@@ -38,6 +40,7 @@ const TYPE_NAME = {
   steps: '步骤',
   callout: '提示',
   bulletList: '列表',
+  heading: '小标题',
   code: '代码',
   todo: '占位',
 }
@@ -72,16 +75,19 @@ export function sectioned(note) {
 
 const sectionsOf = (note) => new Map(sectioned(note).map((r) => [r.block.id, r.section]))
 
+// 小标题不该参与判重：它只是几句短语，跟正文块「开头一样」不说明任何事
 const blockKey = (b) =>
-  squash(b.text || b.term || b.question || b.answer || b.latex || (b.items || [])[0] || '')
+  b?.type === 'heading'
+    ? ''
+    : squash(b.text || b.term || b.question || b.answer || b.latex || (b.items || [])[0] || '')
 
 /* ---------- 结构诊断：模型自己看不出笔记哪里歪了，程序先算给它 ---------- */
 
 export function diagnose(note) {
   const rows = sectioned(note)
-  const total = rows.length
+  const total = rows.filter((r) => r.block.type !== 'heading').length
   const sections = SECTIONS.map((s) => {
-    const items = rows.filter((r) => r.section === s.id).map((r) => r.block)
+    const items = rows.filter((r) => r.section === s.id && r.block.type !== 'heading').map((r) => r.block)
     const types = {}
     for (const b of items) types[b.type] = (types[b.type] || 0) + 1
     return { id: s.id, title: s.title, count: items.length, types }
@@ -110,9 +116,12 @@ export function diagnose(note) {
     return hits
   }
   for (const s of sections) {
-    const items = rows.filter((r) => r.section === s.id).map((r) => r.block.type)
-    for (const h of contiguous(items))
+    const items = rows.filter((r) => r.section === s.id && r.block.type !== 'heading').map((r) => r.block.type)
+    for (const h of contiguous(items)) {
+      // 列表/步骤已经由下面那条「开了好几摊」说过了，别把同一件事说两遍
+      if ((h.type === 'bulletList' || h.type === 'steps') && h.n >= 3) continue
       flags.push(`${s.title} 里连着 ${h.n} 个${TYPE_NAME[h.type] || h.type} —— 多半该合并成一张卡，或者拆进别的段`)
+    }
   }
 
   const seen = new Map()
@@ -172,12 +181,38 @@ export function diagnose(note) {
         `用 rewrite_block 把整块重吐一次、带上 title：这条式子在算什么、左边是什么、右边各项是什么；text 留给变量含义`,
     )
 
+  // 没名字的列表：三条以上并列条目，却不知道这组在讲什么
+  const nameless = rows.filter((r) => listBare(r.block))
+  if (nameless.length)
+    flags.push(
+      `${nameless.map((r) => r.block.id).join('、')} 是没名字的列表 —— 条目摆在那儿，读者不知道这组在讲什么。` +
+        `用 rewrite_block 补一行 text（这组叫什么，例如「同质其实有两种含义」）；补不出来就说明这几条本来不是一组，拆开重排`,
+    )
+
   for (const s of sections) {
     if (!s.count) continue
     if (s.id === 'qa' && s.types.qa !== s.count)
       flags.push(`「高频问法」里有 ${s.count - (s.types.qa || 0)} 块不是问答卡 —— 大概放错段了`)
     if (s.id === 'pitfall' && s.types.pitfall !== s.count)
       flags.push(`「我踩过的坑」里有 ${s.count - (s.types.pitfall || 0)} 块不是坑卡 —— 大概放错段了`)
+  }
+
+  // 一个段里同一种块开了好几摊：每摊单看都没错，合起来是同一件事被切成几份。
+  // 这段话说的是「你可能该分层或者该合并」，不是「你必须改」
+  for (const s of sections) {
+    for (const [t, n] of Object.entries(s.types)) {
+      if (t !== 'bulletList' && t !== 'steps') continue
+      if (n < 3) continue
+      const pool = rows.filter((r) => r.section === s.id && r.block.type === t)
+      const items = pool.reduce((sum, r) => sum + arr(r.block.items).length, 0)
+      const subs = rows.filter((r) => r.section === s.id && r.block.type === 'heading').length
+      flags.push(
+        `「${s.title}」里有 ${n} 个${TYPE_NAME[t]}块（${pool.map((r) => r.block.id).join('、')}），条目加起来 ${items} 条` +
+          (subs ? '' : '，一个中间标题都没有') +
+          ` —— 它们在讲同一件事的不同侧面吗？是同一件事的几个侧面：并成一块（items 连着排，原来各自的 text 降成条目里的「**前缀**：」）；` +
+          `确实是几件不同的事：给每拨前面加一个 heading（小标题），别让 ${n} 拨平铺堆在同一层`,
+      )
+    }
   }
 
   const text = [
@@ -472,8 +507,22 @@ const LINE_FIELDS = [
 // 一块 → 若干「能单独改写的一段」，每段带一条写回路径（text / items[2] / rows[1].a）
 export const blockLines = (b) => {
   const out = []
-  for (const [k, label] of LINE_FIELDS)
-    if (str(b?.[k])) out.push({ path: [k], label, text: str(b[k]) })
+  for (const [k, label] of LINE_FIELDS) {
+    if (!str(b?.[k])) continue
+    // 同一个 text 字段在不同块里身份不同：列表/步骤里它是这组的名字，小标题整块就是一行标题。
+    // patch_block 抄错位置就会把它当正文改，标签得说清
+    const lb =
+      k !== 'text'
+        ? label
+        : b.type === 'bulletList'
+          ? '列表名'
+          : b.type === 'steps'
+            ? '步骤名'
+            : b.type === 'heading'
+              ? '小标题'
+              : label
+    out.push({ path: [k], label: lb, text: str(b[k]) })
+  }
   arr(b?.items).forEach((x, i) => {
     if (str(x)) out.push({ path: ['items', i], label: `第 ${i + 1} 条`, text: str(x) })
   })
@@ -765,6 +814,7 @@ function runReviseTool(ctx, name, raw) {
       return reply('这块内容是空的、或者块类型不认识，没写进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
     if (formulaBare(got.block)) return reply(FORMULA_BARE, '⚠ 公式没有标题')
+    if (listBare(got.block)) return reply(LIST_BARE, '⚠ 列表没有名字')
     // 原块本来就是术语表 → 那是在整理它自己，不拦；
     // 原块是正文 → 把它改写成术语表会丢内容，连它自己那句一起算，提示并回原文
     if (glossaryOf(e.old || e.block).length < 2) {
@@ -850,6 +900,8 @@ function runReviseTool(ctx, name, raw) {
     // 老数据可能本来就没标题：这种情况不拦（否则任何一次局部修改都会被卡住），只说一声
     if (str((e.old || e.block)?.title) && formulaBare(ok.block))
       return reply(`${FORMULA_BARE}这一下把标题掏空了，已回滚。`, '⚠ 公式标题会被改空')
+    if (str((e.old || e.block)?.text) && listBare(ok.block))
+      return reply(`${LIST_BARE}这一下把这组的名字掏空了，已回滚。`, '⚠ 列表名会被改空')
 
     // 改一小段也能把一块改成「术语表」：原块本来不是表才查，查到了就退回
     if (glossaryOf(e.old || e.block).length < 2) {
@@ -878,6 +930,7 @@ function runReviseTool(ctx, name, raw) {
       return reply('这块内容是空的、或者块类型不认识，没加进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
     if (formulaBare(got.block)) return reply(FORMULA_BARE, '⚠ 公式没有标题')
+    if (listBare(got.block)) return reply(LIST_BARE, '⚠ 列表没有名字')
     const verdict = addsVerdict(plan, args.adds, got.block)
     if (verdict) return reply(addsBounce(plan, verdict), '⚠ 这块不是新信息')
     const glBad = glossaryReject(plan, got.block, '')
@@ -1686,13 +1739,25 @@ export function normalizeOps(raw, note) {
   return out
 }
 
-// 空段落不留在笔记里：heading 后面没块就别显示
+// 空段落不留在笔记里：heading 后面没块就别显示。
+// 小标题同理 —— 它后面直接接另一个标题就成了一句空口号，删掉
 const compact = (list) => {
   const out = []
   for (let i = 0; i < list.length; i++) {
     const b = list[i]
+    if (b.type !== 'heading') {
+      out.push(b)
+      continue
+    }
     const next = list[i + 1]
-    if (b.type === 'heading' && b.level === 2 && (!next || next.type === 'heading')) continue
+    // 段落标题（level 2）后接着另一个段落标题 = 这一段是空的
+    if (b.level !== 3) {
+      if (!next || (next.type === 'heading' && next.level !== 3)) continue
+      out.push(b)
+      continue
+    }
+    // 小标题后面没有正文（直接接标题、或者到头了）= 一句空口号，段首段尾都算
+    if (!next || next.type === 'heading') continue
     out.push(b)
   }
   return out

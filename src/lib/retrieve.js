@@ -81,9 +81,17 @@ export function noteText(note, { budget = 7000, ids = false } = {}) {
   let sec = ''
   let wrote = false
   for (const b of note.blocks || []) {
-    if (b.type === 'heading') {
+    if (b.type === 'heading' && (b.level || 2) === 2) {
       sec = b.text || ''
       if (ids) lines.push(`## ${sec}　[#${b.id}]`)
+      continue
+    }
+    // 段内小标题（level 3）还是内容的一部分：它不改段归属，但模型得看得见、抄得到它的 id
+    if (b.type === 'heading') {
+      const t = (b.text || '').trim()
+      if (!t) continue
+      wrote = true
+      lines.push(ids ? `- [#${b.id}] (小标题 · ${sec}) ${t}` : `- (小标题 · ${sec}) ${t}`)
       continue
     }
     const t = blockText(b).trim()
@@ -102,10 +110,12 @@ export function sectionStats(note) {
   const out = []
   let sec = ''
   for (const b of note.blocks || []) {
-    if (b.type === 'heading') {
+    if (b.type === 'heading' && (b.level || 2) === 2) {
       sec = b.text || ''
       continue
     }
+    // 小标题不算内容块：问「这段写了几块」时它不占名额
+    if (b.type === 'heading') continue
     if (!blockText(b).trim()) continue
     const hit = out.find((x) => x.title === sec)
     if (hit) hit.n++

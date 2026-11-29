@@ -175,9 +175,12 @@ const onLinkClick = (e) => {
 
   <pre v-else-if="block.type === 'code'" class="blk-code"><code>{{ block.text }}</code></pre>
 
-  <ul v-else-if="block.type === 'bulletList'" class="blk-list rt">
-    <li v-for="(it, i) in block.items || []" :key="i" v-html="htmlOf(it)"></li>
-  </ul>
+  <div v-else-if="block.type === 'bulletList'" class="blk-bullets">
+    <div v-if="block.text" class="list-title rt" v-html="textHtml"></div>
+    <ul class="blk-list rt">
+      <li v-for="(it, i) in block.items || []" :key="i" v-html="htmlOf(it)"></li>
+    </ul>
+  </div>
 
   <hr v-else-if="block.type === 'divider'" />
 

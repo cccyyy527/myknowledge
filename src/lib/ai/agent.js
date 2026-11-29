@@ -49,6 +49,7 @@ const BLOCK_SCHEMA = {
         'steps',
         'callout',
         'bulletList',
+        'heading',
         'code',
         'todo',
       ],
@@ -59,7 +60,11 @@ const BLOCK_SCHEMA = {
       description:
         '这块归到哪一节（按内容语义，不按内容来源）：core 核心结论＝只放能追问「凭什么」的断言；detail 推导/细节＝公式、前提、无偏性、与替代方案的对比；qa 高频问法＝只有「面试官原话 + 我怎么答」的问答卡才放这里；pitfall 我踩过的坑＝真答错过做错过的事 + 怎么改；todo 还没查清的占位。',
     },
-    text: { type: 'string' },
+    text: {
+      type: 'string',
+      description: 'bulletList / steps 的 text 是这组的名字（这组在讲什么），三条以上时必填；heading 的 text 就是小标题本身',
+    },
+    level: { type: 'number', description: 'heading 用，固定填 3；段落级标题由程序按 section 生成' },
     term: { type: 'string' },
     title: { type: 'string', description: 'formula 块必填：一句话说这条公式在算什么' },
     detail: { type: 'string' },

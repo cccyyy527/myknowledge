@@ -182,7 +182,7 @@ const ADD = [
   ['pitfall', '坑', { text: '', cause: '', avoid: '' }],
   ['steps', '步骤', { text: '', items: [''] }],
   ['callout', '提示', { tone: 'tip', text: '' }],
-  ['bulletList', '列表', { items: [''] }],
+  ['bulletList', '列表', { text: '', items: [''] }],
   ['paragraph', '段落', { text: '' }],
   ['code', '代码', { text: '' }],
   ['image', '图片', { src: '', text: '' }],

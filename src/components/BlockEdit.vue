@@ -330,6 +330,7 @@ const LABELS = {
     </template>
 
     <template v-else-if="block.type === 'bulletList'">
+      <input v-model="block.text" class="inp inp-listname" placeholder="这组条目是什么（可选，会当小标题）" />
       <input
         v-for="(_, i) in block.items || []"
         :key="i"

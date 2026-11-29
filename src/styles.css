@@ -346,6 +346,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 
 .blk-code { background: #f6f5f3; border: 1px solid var(--line); border-radius: 8px; padding: 11px 13px; overflow-x: auto; font-size: 12.5px; margin: 0; }
 .blk-list { margin: 0; padding-left: 22px; }
+.list-title { font-weight: 600; font-size: 14px; margin-bottom: 6px; }
 .blk-unknown { color: var(--ink-3); }
 
 /* 段内换行：编辑态是 textarea，手敲的 \n 得留着；
@@ -354,6 +355,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 .def-text,
 .def-detail,
 .steps-title,
+.list-title,
 .blk-steps li,
 .blk-list li,
 .cmp-row > span,
@@ -394,6 +396,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 .blk-h2 strong,
 .blk-h3 strong,
 .steps-title strong,
+.list-title strong,
 .def-term strong,
 .cmp-head strong {
   color: var(--ink);
@@ -454,6 +457,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 .inp + .inp { margin-top: 0; }
 .inp-heading { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; padding-bottom: 5px; border-bottom: 1px solid var(--line); border-radius: 0; }
 .inp-subhead { font-size: 15px; font-weight: 650; }
+.inp-listname { font-size: 14px; font-weight: 600; }
 .inp-mono { font-family: var(--mono); font-size: 13px; }
 .inp-mini { width: auto; min-width: 110px; }
 .inp-text { line-height: 1.65; }

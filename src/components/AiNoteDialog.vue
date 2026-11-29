@@ -40,6 +40,8 @@ const rounds = ref([]) // 前几轮要过什么，控制 placeholder / 按钮文
 const thread = ref([]) // 真对话消息（含 system 和工具调用记录），跨轮交给模型
 const chat = ref([]) // 面板上看到的对话流：{ who: 'me'|'ai', text, live }
 const title = ref('')
+// 这个面板里你勾掉过的改动：跨轮攒着交给模型，否则它下一轮照原样再提一次，你得再勾一次
+const rejected = ref([])
 
 const clone = (v) => JSON.parse(JSON.stringify(v))
 
@@ -72,6 +74,7 @@ const restart = () => {
   advice.value = ''
   related.value = []
   instruction.value = ''
+  rejected.value = []
   view.value = 'preview'
   showKeep.value = false
   say('')
@@ -131,6 +134,18 @@ const run = async (preset) => {
   const cur = preview.value
   const curTitle = title.value || work.value.title
   const keepRows = rows.value.length > 0
+  // 你勾掉的那些记下来：下一轮模型得知道「这几处我不要」，不然它照原样再提一遍。
+  // 反过来，这一轮你勾上的（说明你改主意要了）就从名单里撤掉，别拿旧选择挡新选择
+  const opKey = (r) => `${r.op}:${r.id || r.to?.title || ''}`
+  const yes = new Set(rows.value.filter((r) => r.op !== 'keep' && r.checked).map(opKey))
+  const kept = rejected.value.filter((r) => !yes.has(opKey(r)))
+  const skipped = rows.value
+    .filter((r) => r.op !== 'keep' && !r.checked)
+    .map((r) => ({ op: r.op, id: r.id, section: r.section, block: r.block, to: r.to }))
+  if (skipped.length || kept.length !== rejected.value.length) {
+    const seen = new Set(kept.map(opKey))
+    rejected.value = [...kept, ...skipped.filter((r) => !seen.has(opKey(r)))].slice(-12)
+  }
   if (keepRows && cur) base.value = { title: curTitle, blocks: cur.blocks.map((b) => ({ ...b })) }
   rows.value = []
   titleHint.value = ''
@@ -149,6 +164,7 @@ const run = async (preset) => {
       outside: outside.value,
       history: rounds.value,
       messages: thread.value,
+      rejected: rejected.value,
       cfg: { ...cfg.value, thinking: think.value ? 'on' : 'off' },
       onStep: (step) => {
         say(step)

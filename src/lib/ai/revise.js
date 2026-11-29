@@ -582,7 +582,12 @@ const nearby = (plan, id, span = 1) => {
     .join('\n')
 }
 
-const reply = (content, summary = '') => ({ content, summary })
+// 第三格 bad 靠 summary 前缀判断：「⚠」是「这一下没生效」的约定，所有拒绝分支都用它开头。
+// 一批 tool_calls 要不要整批回滚靠这一格，所以新的拒绝分支也必须用 ⚠
+const reply = (content, summary = '') => ({ content, summary, bad: summary.startsWith('⚠') })
+
+// 整批回滚后面板上的那一行：动作确实执行过，但已经撤销了，别让它看着像真改了
+const undid = (summary) => `↩ ${str(summary).replace(/^\S+\s+/, '')}（已撤销）`
 
 // 术语表是最常见的「该改却新开一块 / 该并在原文里却重列一遍」：
 // 缩写这篇里明明出现过，全称在那一块的括号里补一句就行
@@ -1291,6 +1296,59 @@ export function leftoverMerges(note, ops) {
 }
 
 // 计划 → ops。挪回原段的不算挪（否则落库时会被当成「没变」而丢掉顺序）
+// 用户上一轮勾掉了什么：删的留着、改的没采纳。程序这边只看到「这一版里没有它」，
+// 模型那边连这点都看不到 —— 下一轮它照原样再提一次，用户就得再勾一次
+const rejectText = (r) => {
+  const id = str(r.id)
+  const gist = clipLine(gistOf(r.block || {}), 16)
+  if (r.op === 'drop')
+    return `- 删掉 ${id}：用户要留着这块（「${gist}」）。别再删它，也别换个 id / 换个说法再删一遍`
+  if (r.op === 'replace')
+    return `- 把 ${id} 改成你上一版那样：用户没采纳（那版开头是「${gist}」）。换个改法，或者别动它`
+  if (r.op === 'move')
+    return `- 把 ${id} 挪到「${secTitle(r.section)}」：用户没采纳，位置就按现在的`
+  if (r.op === 'add') return `- 新加一块（「${gist}」）：用户没要，别再照原样加一次`
+  if (r.op === 'split') return `- 拆出《${str(r.to?.title)}》：用户没采纳`
+  return `- ${str(r.op)}：用户没勾`
+}
+
+const rejectsText = (list) => {
+  const rows = arr(list)
+    .filter((r) => r && r.op && r.op !== 'keep')
+    .slice(0, 12)
+  if (!rows.length) return ''
+  return `\n\n用户上一轮没勾的改动（这一版里没有它们 —— 别再照原样提一次）：\n${rows.map(rejectText).join('\n')}`
+}
+
+// 一批 tool_calls 要么全成、要么全不成。它一次发三四条时，中间一条被拒、其余几条已经改进 plan，
+// 它看到的是「四条都成功」—— 后面所有判断都建在一个不存在的现状上。这里把改动的部分拍个快照，
+// 整批里有一条没通过就全部还原（读不算：读完就是读完了，跟 plan 无关）
+const snapshot = (c) => ({
+  plan: JSON.parse(JSON.stringify(c.plan)),
+  drops: JSON.parse(JSON.stringify(c.drops)),
+  splits: JSON.parse(JSON.stringify(c.splits)),
+  seq: c.seq,
+  wrote: new Set(c.wrote),
+  touch: { ...c.touch },
+  dupBounced: c.dupBounced,
+  done: c.done,
+  title: c.title,
+  advice: c.advice,
+})
+
+const restore = (c, s) => {
+  c.plan = s.plan
+  c.drops = s.drops
+  c.splits = s.splits
+  c.seq = s.seq
+  c.wrote = s.wrote
+  c.touch = s.touch
+  c.dupBounced = s.dupBounced
+  c.done = s.done
+  c.title = s.title
+  c.advice = s.advice
+}
+
 const planToOps = (ctx) => [
   ...ctx.plan.map((e) => {
     const flag = e.outside ? { outside: true } : {}
@@ -1317,6 +1375,7 @@ export async function reviseNote({
   outside = false,
   history = [],
   messages,
+  rejected = [],
   onStep,
 } = {}) {
   const cur = sectioned(note).map((r) => ({ ...r.block, section: r.section }))
@@ -1348,7 +1407,7 @@ ${allowSplit ? `\n分类树（split_note 的 topicId 从这里原样复制）：
   const follow = `这一轮现在的样子（是你前面几轮改完的成品；块 id 以这里为准，以前的 id 已经作废）：
 ${JSON.stringify(cur)}
 
-这一轮要做的：${want}`
+这一轮要做的：${want}${rejectsText(rejected)}`
 
   // 有线程就沿用（真对话），没有就开一条新的；旧线程里可能还留着工具消息，这里再拍平一遍
   const thread = arr(messages).length
@@ -1398,7 +1457,10 @@ ${JSON.stringify(cur)}
       if (e.noTools) throw new Error(`当前模型不支持工具调用（整篇助手需要），到「设置」换成 deepseek-chat 这类通用模型再试`)
       throw e
     }
-    const { text, toolCalls, reasoning, thinking } = res
+    const { text, toolCalls, reasoning, thinking, finish } = res
+    // 撞到输出上限：tool_calls 的 arguments 会从中间断掉。`cleanBlock` 那层只查字段在不在，
+    // 半截的块也能过 —— 只有这里知道「这轮是被截断的」
+    const cut = finish === 'length'
     // 它不调工具、直接说话了：放回对话线程里（用户能接着追问），已经改好的照旧保留
     if (!toolCalls.length) {
       const said = str(text).trim()
@@ -1421,24 +1483,54 @@ ${JSON.stringify(cur)}
     if (thinking && reasoning) said.reasoning_content = reasoning
     if (!(thinking && reasoning)) think = false
     thread.push(said)
+    const shot = snapshot(ctx)
+    const outs = []
+    let mutating = 0
+    let failed = 0
     for (const c of toolCalls) {
-      let args = {}
+      const read = READ_TOOLS.has(c.function.name)
+      if (!read) mutating++
+      let args = null
       try {
         args = JSON.parse(c.function.arguments || '{}')
       } catch {
-        args = {}
+        args = null
       }
-      const out = runReviseTool(ctx, c.function.name, args)
-      if (onStep && out.summary) onStep(out.summary)
+      const out = args
+        ? runReviseTool(ctx, c.function.name, args)
+        : reply(
+            `这个调用的参数不是完整 JSON${cut ? '（这一轮输出撞到了长度上限，被截断了）' : ''}，没执行。\n` +
+              `别把整块重打一遍 —— 拆小：先 read_block 看现状，再用 patch_block 只改一句话。`,
+            '⚠ 参数被截断',
+          )
+      if (out.bad && !read) failed++
+      outs.push({ c, out, read })
+    }
+    // 只有「一条以上」的改动才谈得上回滚：单独一条被拒本来就没生效，不用惊动它
+    const rollback = failed > 0 && mutating > 1
+    if (rollback) restore(ctx, shot)
+    const badNames = outs.filter((o) => o.out.bad && !o.read).map((o) => o.c.function.name)
+    for (let i = 0; i < outs.length; i++) {
+      const { c, out, read } = outs[i]
+      // 面板上那一行也得跟着回滚：不然它明明已经撤销，用户看到的还是「🗑 删一块」
+      if (onStep && out.summary) onStep(rollback && !read ? undid(out.summary) : out.summary)
+      let body = out.content
+      if (rollback) {
+        body +=
+          `\n\n⚠ 这一批 ${mutating} 个改动里有 ${failed} 个没通过（${badNames.join('、')}），整批都没生效、已经全部撤销` +
+          `${read ? '' : '，包括这一下'}。把上面那条报错改掉，然后把这 ${mutating} 个动作一起重新发一次 —— ` +
+          `不要只补发失败的那条，也不要把撤销掉的当成已经改过了。`
+      } else if (cut && i === outs.length - 1) {
+        // 没被 JSON 拦下来的截断：字段可能被砍了半句。让它自己核一遍，别把半句话写进笔记
+        body += `\n\n（这一轮输出撞到了长度上限 —— 上面这个动作如果是长块，字段可能被截半句。用 read_block 核一遍，缺的用 patch_block 补。）`
+      }
       // 改动类的结果后面挂目录：这是它多轮里唯一能「回头看全篇」的地方。
       // 查的结果不挂 —— 查就是要精确答案，再糊上一份目录只会把它要看的那个片段淹掉。
-      // 交差之后也不用挂，那一轮已经结束了
-      const body =
-        ctx.done || READ_TOOLS.has(c.function.name)
-          ? out.content
-          : `${out.content}\n\n${ledger(ctx.plan)}`
-      thread.push({ role: 'tool', tool_call_id: c.id, content: body })
+      // 回滚的那一批也不挂：那一批的现状已经不存在了。交差之后也不用挂，那一轮已经结束了
+      const withList = !ctx.done && !read && !rollback
+      thread.push({ role: 'tool', tool_call_id: c.id, content: withList ? `${body}\n\n${ledger(ctx.plan)}` : body })
     }
+    if (rollback && onStep) onStep(`⚠ 整批回滚（${badNames.join('、')} 没通过）`)
   }
 
   return {

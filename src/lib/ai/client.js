@@ -566,8 +566,10 @@ export function chatStreamTools(
         throw e
       }
       // thinking 是「这一轮到底有没有开思考」：调用方要靠它决定要不要把 reasoning_content
-      // 原样回传给 API，降级重跑过的那一轮是 false
-      return { text, toolCalls, reasoning, thinking: on }
+      // 原样回传给 API，降级重跑过的那一轮是 false。
+      // finish 是 stop / length / tool_calls：带工具时撞到长度上限，tool_calls 的参数会从中间断掉，
+      // 调用方得知道这件事，否则只看到「JSON 解析失败」而不知道是被截断的
+      return { text, toolCalls, reasoning, thinking: on, finish }
     }).catch((e) => {
       // 端点压根不认 tools / functions 时才值得退回预检索流程：只认 4xx 里明确提到 tools 的报错，
       // 别让「超时」「没返回内容」这种偶发错误把 agent 永久关掉

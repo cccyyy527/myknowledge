@@ -37,6 +37,8 @@ export const BLOCK_SPEC = `
 text / answer / detail 这些长文本字段里可以用 \\n 换行，界面上会真的断行。适合「一句话结论 + 换行 + 一句限定」这种两行式写法；但别用换行去模仿表格或多级缩进，那属于该拆块的情况。**换行也不等于拆开**：一段里连着四五句话，那是四五件事，该拆块或改成 bulletList，不是插几个 \\n 让它看起来分行了。
 关键字可以用 **两个星号** 加粗，行内术语可以用 \`反引号\` 标成代码。加粗只留给真正要扫一眼的关键词，一段里别超过两处。
 
+**正文里不许出现「库外」这类来源标注。** 哪些内容来自模型自己的知识，由程序在别的字段上记，不写进 text：不要出现「【库外】」「（库外知识）」「库外补充：」「外部知识」这类字样，也不要写「以下为补充」当小标题顶替它。削标记的时候会连带弄坏句子，而读者要看的是内容本身，不是来源标签。
+
 引用别的笔记：正文里提到库里另一篇笔记讲的东西时，写 [[那篇的完整标题]]（中文方括号要写两遍、标题一个字都不能改）。找不到确切标题就别硬编，宁可不用。
 - 整段只有这一个引用、没有别的话时，会渲染成一张跳转卡片，适合放在某段里做「相关」。
 - 标题对不上任何一篇时，界面上会显示成虚线「未创建」，点一下才新建。`
@@ -58,7 +60,20 @@ export const arr = (v) => (Array.isArray(v) ? v : [])
 // 回答里用这一行切开「引你自己的笔记」和「模型自己的知识」。
 // 只给程序认，正文渲染和写进笔记之前都要削掉，用户永远看不到这几个字。
 export const OUTSIDE_MARK = '【库外】'
-const MARK_RE = /【\s*库外(?:补充)?\s*】/g
+// 模型不会老实写同一个字面量：见过「【库外知识】」「[库外]」「（库外补充）」「**库外**」
+// 「库外补充说明：」这些写法，只认死「【库外】」会漏一大半，所以认三件事：
+// 括注里以「库外 / 外部知识 / 模型补充 / AI 补充」开头、尾巴不超过 10 个字，整段削
+const TAIL = '[^】\\]）)\\n]{0,10}'
+const WORD = '(?:库外|外部知识|模型补充|AI\\s*补充|AI\\s*知识)'
+const MARK_BRACKET = `[【\\[（(]\\s*${WORD}${TAIL}[】\\]）)]`
+// 括注外面可能还包着粗体，要连着 ** 一起吞掉，否则会剩下半截 ****
+const MARK_BOLD_RE = new RegExp(`\\*{1,2}\\s*(?:${MARK_BRACKET}|${WORD}${TAIL}?)\\s*\\*{1,2}`, 'g')
+const MARK_RE = new RegExp(MARK_BRACKET, 'g')
+// 连括号都省了、整行只有「库外」「库外知识」这种标注
+const MARK_LINE_RE = /^[ \t>·*•-]*库外[^\n]{0,10}[：:，,]?[ \t]*$/gm
+// 切「哪段是模型自己的知识」用，不带 g
+const MARK_TEST_RE = new RegExp(MARK_BRACKET)
+const HAS_WORD_RE = new RegExp(WORD)
 
 // 块 id / 笔记 id 只给工具认（read_note 用它指块、save_note 的 blockId 填它），
 // 模型偶尔会把 [#b-xxxx] 这类编号抄进回答正文，渲染和落盘前一律削掉
@@ -75,11 +90,42 @@ const tidyIds = (s) =>
     .replace(/(\S)[ \t]{2,}/g, '$1 ')
     .replace(/[ \t]+$/gm, '')
 
+// 只削标记，不动排版：渲染层也要用，别顺手 trim 掉用户的行首缩进
+export const stripOutside = (v) => {
+  const s = str(v)
+  if (!HAS_WORD_RE.test(s)) return s
+  let t = s.replace(MARK_BOLD_RE, '').replace(MARK_RE, '').replace(MARK_LINE_RE, '')
+  // 标记剥掉后常留下一个孤零零的冒号 / 顿号 / 开头空格
+  t = t.replace(/^[ \t]*[：:，,、][ \t]*/, '').replace(/^[ \t]+/, '')
+  return t
+}
+
+// 程序认的标记削掉之后，正文里还留着这几个词 → 那是模型在跟读者解释来源，
+// 该打回让它删掉：笔记里不该出现「库外」这类字眼
+const SOURCE_WORD_RE = /库外|外部知识|模型补充/
+export const sourceWord = (b) => {
+  const m = JSON.stringify(b || {}).match(SOURCE_WORD_RE)
+  return m ? m[0] : ''
+}
+export const SOURCE_WORD = (w) =>
+  `这块里还写着「${w}」—— 正文里不要提来源。把这类括注、标注删掉，内容本身照写；哪些是新补的由工具参数记，读者不用知道。`
+
 // 写进笔记、渲染之前都把标记抹掉，内容整段保留 —— 落盘时不再区分「库内 / 库外」
 export const stripMark = (v) => {
-  const s = str(v).replace(MARK_RE, '')
+  const s = stripOutside(v)
   // 没出现编号就原样返回，免得动到别的正文排版
   return (hasIdMark(s) ? tidyIds(s) : s).trim()
+}
+
+// 回答里出现标记时，后面那段是模型自己的知识，要单独标出来；两边都削一遍再返回
+export const splitOutside = (text) => {
+  const s = str(text)
+  const m = s.match(MARK_TEST_RE)
+  if (!m) return { inside: stripMark(s), outside: '' }
+  return {
+    inside: stripMark(s.slice(0, m.index)),
+    outside: stripMark(s.slice(m.index + m[0].length)),
+  }
 }
 
 export const VALID = new Set([

@@ -19,6 +19,8 @@ import {
   FORMULA_BARE,
   listBare,
   LIST_BARE,
+  sourceWord,
+  SOURCE_WORD,
   BLOCK_ARG,
   AFTER_ARG,
   OUTSIDE_ARG,
@@ -189,6 +191,14 @@ export function diagnose(note) {
         `用 rewrite_block 补一行 text（这组叫什么，例如「同质其实有两种含义」）；补不出来就说明这几条本来不是一组，拆开重排`,
     )
 
+  // 正文里写着「库外」「外部知识」这类来源标注：读者要看的是内容，不是来源标签
+  const marked = rows.filter((r) => sourceWord(r.block)).slice(0, 6)
+  if (marked.length)
+    flags.push(
+      `${marked.map((r) => r.block.id).join('、')} 里写着来源标注（「${sourceWord(marked[0].block)}」这类）。` +
+        `用 patch_block 把那半句括注删掉，内容本身留着 —— 这几块里没有「哪来的」这回事`,
+    )
+
   for (const s of sections) {
     if (!s.count) continue
     if (s.id === 'qa' && s.types.qa !== s.count)
@@ -277,8 +287,8 @@ const REVISE_EXTRA = {
   split: `还能调 split_note：这篇装了两件不相关的事，把次要那几块挪去单独一篇（原篇不再留它们）。
 - split_note 要克制：只有「这篇真正在讲两件事、拆开后各自更完整」才用。为了看起来整齐而拆细，只会让库更碎。`,
   outside: `- 用户允许你用笔记之外的知识补内容。笔记里没写清楚、或者明显缺的那一块，可以直接写进去，但要写成能站住的结论：写清成立条件、适用范围，别只丢一句结论。
-- 这类库外内容调工具时带 outside:true，用户能在面板上逐条看到哪些是新知识、再决定要不要。只在 add_block / rewrite_block 上标。
-- 库外内容也要守上面的规矩：不要编具体数字、论文名、公司案例；拿不准的就用 todo 块占位，别硬写。`,
+- 这类内容靠工具参数 outside:true 让用户知道来源，只在 add_block / rewrite_block 上填。text 里一个字都不许提来源 —— 不写「库外」「库内」「模型补充」「外部知识」这类字样，也不要加括注标注。
+- 补进来的内容也要守上面的规矩：不要编具体数字、论文名、公司案例；拿不准的就用 todo 块占位，别硬写。`,
   thinking: `- 每一步只想这一个动作，别在思考里把整篇稿子预演一遍 —— 后面的步骤等看到前一步的结果再想。`,
 }
 
@@ -390,7 +400,7 @@ function reviseTools(allowSplit) {
       function: {
         name: 'add_block',
         description:
-          '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。调之前先 find 一遍你要写的东西（缩写 + 中文叫法各搜一次）—— 搜到了就别加，用 patch_block 补进原来那句。然后再想 adds：这块让读者多知道了什么**新**事？想不出来，就说明它该并进已有的那一块。术语全称 / 别名 / 读法 / 换种写法重列这类补充，一律不算新增。',
+          '新增一块：补空掉的小节、放拆分出来的后半段、补明显缺的那一块。调之前先 find 一遍你要写的东西（缩写 + 中文叫法各搜一次）—— 搜到了就别加，用 patch_block 补进原来那句。然后再想 adds：这块让读者多知道了什么**新**事？想不出来，就说明它该并进已有的那一块。术语全称 / 别名 / 读法 / 换种写法重列这类补充，一律不算新增。',
         parameters: {
           type: 'object',
           properties: {
@@ -815,6 +825,8 @@ function runReviseTool(ctx, name, raw) {
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
     if (formulaBare(got.block)) return reply(FORMULA_BARE, '⚠ 公式没有标题')
     if (listBare(got.block)) return reply(LIST_BARE, '⚠ 列表没有名字')
+    const word = sourceWord(got.block)
+    if (word) return reply(SOURCE_WORD(word), '⚠ 正文里写了来源标注')
     // 原块本来就是术语表 → 那是在整理它自己，不拦；
     // 原块是正文 → 把它改写成术语表会丢内容，连它自己那句一起算，提示并回原文
     if (glossaryOf(e.old || e.block).length < 2) {
@@ -902,6 +914,10 @@ function runReviseTool(ctx, name, raw) {
       return reply(`${FORMULA_BARE}这一下把标题掏空了，已回滚。`, '⚠ 公式标题会被改空')
     if (str((e.old || e.block)?.text) && listBare(ok.block))
       return reply(`${LIST_BARE}这一下把这组的名字掏空了，已回滚。`, '⚠ 列表名会被改空')
+    // 改一小段也能把「库外」这类来源标注塞进来：原来没有、改完有了就退回
+    const word = sourceWord(ok.block)
+    if (word && !sourceWord(e.old || e.block))
+      return reply(`${SOURCE_WORD(word)}这一下已经回滚。`, '⚠ 改出了来源标注')
 
     // 改一小段也能把一块改成「术语表」：原块本来不是表才查，查到了就退回
     if (glossaryOf(e.old || e.block).length < 2) {
@@ -931,6 +947,8 @@ function runReviseTool(ctx, name, raw) {
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
     if (formulaBare(got.block)) return reply(FORMULA_BARE, '⚠ 公式没有标题')
     if (listBare(got.block)) return reply(LIST_BARE, '⚠ 列表没有名字')
+    const word = sourceWord(got.block)
+    if (word) return reply(SOURCE_WORD(word), '⚠ 正文里写了来源标注')
     const verdict = addsVerdict(plan, args.adds, got.block)
     if (verdict) return reply(addsBounce(plan, verdict), '⚠ 这块不是新信息')
     const glBad = glossaryReject(plan, got.block, '')

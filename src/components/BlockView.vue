@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ready as mathReady, loadMath, renderMath } from '../lib/math.js'
 import { liveNotes } from '../lib/store.js'
+import { stripOutside } from '../lib/ai/schema.js'
 import { canCreate, isWholeCard, linkLabel, resolveLink } from '../lib/links.js'
 
 const props = defineProps({
@@ -52,7 +53,9 @@ const chipHtml = (link, card) => {
 
 // 一段文字 → HTML：先转义，再处理 [[ ]] 和 [n]，顺序不能反（[[3]] 会被 [n] 规则先吃掉）
 const htmlOf = (text) => {
-  const raw = String(text || '')
+  // 兜底：库里可能存着早先版本漏掉的库外标记，渲染这一层再削一遍，
+  // 保证这几个字永远不出现在页面上（写入口已经削过了，这里是幂等的）
+  const raw = stripOutside(String(text || ''))
   if (!raw) return ''
   const card = isWholeCard(raw)
   let s = esc(raw).replace(/\[\[([^\[\]\n]+?)\]\]/g, (_m, body) => {

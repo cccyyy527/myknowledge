@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { loadAI, isAiReady, askLibrary, askAgent, archiveAgent, fileAnswer, assembleBlocks, applyChanges, stripMark, SECTIONS, enabledSkills, loadSkillPref, saveSkillPref, writeChecks } from '../lib/ai.js'
+import { loadAI, isAiReady, askLibrary, askAgent, archiveAgent, fileAnswer, assembleBlocks, applyChanges, stripMark, splitOutside, SECTIONS, enabledSkills, loadSkillPref, saveSkillPref, writeChecks } from '../lib/ai.js'
 import { libraryStats } from '../lib/retrieve.js'
 import { attachRefs, cleanBlocks, plainBlocks } from '../lib/draft.js'
 import {
@@ -311,18 +311,8 @@ const rich = (text, used = []) => {
   })
 }
 
-// 回答里出现「【库外】」时，后面那段是模型自己的知识，要单独标出来。
-// 这个标记只给这里用：切完再抹一遍，正文里永远不会露出这几个字
-const OUT_RE = /【\s*库外(?:补充)?\s*】/
-const splitOutside = (text) => {
-  const s = String(text || '')
-  const m = s.match(OUT_RE)
-  if (!m) return { inside: stripMark(s), outside: '' }
-  return {
-    inside: stripMark(s.slice(0, m.index)),
-    outside: stripMark(s.slice(m.index + m[0].length)),
-  }
-}
+// 回答里出现「库外」标记时，后面那段是模型自己的知识，要单独标出来。
+// 标记有十几种写法，识别和削除都交给 schema 里那一个实现（splitOutside），别在这里再抄一份正则
 
 /* ---------- 把一条回答存成笔记 ---------- */
 

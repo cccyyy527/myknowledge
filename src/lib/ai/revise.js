@@ -423,13 +423,13 @@ function runReviseTool(ctx, name, raw) {
     // 合并只做了一半：内容并进了新块，被并的那块还留着 —— 交差之后预览里就是两遍。
     // 规则手册里写了「合并 = 1 块改写 + N−1 次 drop_block」，但没人核对，这里核对。
     const wrote = ctx.wrote || new Set()
-    const ds = planDupes(plan, wrote).filter((d) => wrote.has(d.into.id) || wrote.has(d.src.id))
+    const ds = planDupes(plan, wrote).filter((d) => wrote.has(d.a.id) || wrote.has(d.b.id))
     if (ds.length && (ctx.dupBounced || 0) < 2) {
       ctx.dupBounced = (ctx.dupBounced || 0) + 1
       return reply(halfMergeText(ds), '⚠ 合并没做完')
     }
     if (ds.length) {
-      const tail = `这一篇还有 ${ds.map((d) => `${d.src.id}/${d.into.id}`).join('、')} 在讲同一批条目，没并完。`
+      const tail = `这一篇还有 ${ds.map((d) => `${d.b.id}/${d.a.id}`).join('、')} 在讲同一批条目，没并完。`
       ctx.advice = [str(args.advice).trim(), tail].filter(Boolean).join(' ')
     } else ctx.advice = str(args.advice).trim()
     ctx.title = stripMark(args.title)
@@ -575,84 +575,107 @@ const unitsOf = (b) => {
   return out.map((x) => stripMark(x).trim()).filter((x) => x.length >= 8)
 }
 
-/* ---------- 合并做没做完：被并掉的那块还在不在 ---------- */
+/* ---------- 合并做没做完：两块还在讲同一批条目 ---------- */
 
-// src 的条目有多少条在 other 里已经说过。返回命中数、总数、以及 src 独有的那几条
-// 两种口径：整块字面已经包含这一条（≥.75），或者 other 里有几乎一样的条目（≥.6）。
-// 前者管「整段被抄过去 / 几条并成一段」，后者管「条目逐条重列」
-const coveredBy = (src, other) => {
-  const mine = unitsOf(src)
-  if (!mine.length) return null
-  const otherFlat = flatOf(other)
-  const theirs = unitsOf(other).map((x) => flatOf({ text: x }))
-  let hit = 0
-  const rest = []
-  for (const t of mine) {
-    const f = flatOf({ text: t })
-    const inWhole = !!f && !!otherFlat && pairScore(f, otherFlat) >= 0.75
-    if (inWhole || (f && theirs.some((x) => pairScore(f, x) >= 0.6))) hit++
-    else rest.push(t)
-  }
-  // 一整段被整段抄过去：只有一条也算，但要求够长，免得一句话吻合就判成重复
-  if (hit === 1 && mine.length === 1 && mine[0].length < 40) return null
-  return hit >= 1 ? { hit, total: mine.length, rest } : null
+// 这一条在对方里说过没有。两种口径：对方的整块字面已经包含了它（≥.75，管「几条并成一段」），
+// 或者对方有个几乎一样的条目（≥.6，管「逐条重列」）
+const seenIn = (f, list, whole) =>
+  !!f && (pairScore(f, whole) >= 0.75 || list.some((x) => x && pairScore(f, x) >= 0.6))
+
+// 两块重合多少条、各自独有的是哪几条。
+// 判据是「较短那块的条目有多少在对方里已经说过」。单向覆盖率会漏掉
+// 「原文 4 条 / 术语表 7 条 / 重合 3 条」这种并了一半的局面：3/4 过线、3/7 不过线，
+// 于是方向跟着比率走偏，给出的建议正好是反的（让模型去改已经不重复的那一块）。
+const pairOverlap = (x, y) => {
+  const ux = unitsOf(x)
+  const uy = unitsOf(y)
+  if (!ux.length || !uy.length) return null
+  const fx = ux.map((t) => flatOf({ text: t }))
+  const fy = uy.map((t) => flatOf({ text: t }))
+  const wx = flatOf(x)
+  const wy = flatOf(y)
+  const onlyX = []
+  const hitX = []
+  ux.forEach((t, i) => (seenIn(fx[i], fy, wy) ? hitX : onlyX).push(t))
+  const onlyY = []
+  const hitY = []
+  uy.forEach((t, i) => (seenIn(fy[i], fx, wx) ? hitY : onlyY).push(t))
+  const shared = Math.min(hitX.length, hitY.length)
+  const small = Math.min(ux.length, uy.length)
+  // 只有一条重合时只认「整块被另一块盖住」（几条并成一段），而且得够长，
+  // 免得一个短句恰好出现在别的块里就判成重复
+  if (shared === 1) {
+    const one = small === 1 ? (ux.length === 1 ? ux[0] : uy[0]) : ''
+    if (!one || one.length < 20) return null
+  } else if (shared < 2 || shared / small < 0.6) return null
+  return { onlyX, onlyY, hitX, hitY, shared, totalX: ux.length, totalY: uy.length }
 }
 
-// 全篇找「两块在讲同一批条目」。一对只报一次，方向取吸收方：
-// 这轮刚写过的那块优先当吸收方（内容并进了它）；都不是就看谁被盖得更彻底
+// 全篇找「两块在讲同一批条目」。留哪一块：这轮**最后写**的那块优先（内容刚并进去了），
+// 都不是就留独有内容多的那块；另一块是「该被并掉 / 该削掉重复」的一侧
 const planDupes = (plan, wrote = new Set()) => {
   const live = arr(plan).filter((e) => e.block && e.block.type !== 'heading')
+  const last = [...wrote].pop()
   const out = []
   for (let i = 0; i < live.length; i++) {
     for (let j = i + 1; j < live.length; j++) {
-      const a = live[i]
-      const b = live[j]
-      const dirs = []
-      const ab = coveredBy(b.block, a.block)
-      if (ab) dirs.push({ src: b, into: a, ...ab })
-      const ba = coveredBy(a.block, b.block)
-      if (ba) dirs.push({ src: a, into: b, ...ba })
-      const ok = dirs.filter((d) => d.hit / d.total >= 0.6)
-      if (!ok.length) continue
-      ok.sort((x, y) => {
-        const xw = wrote.has(x.into.id) ? 1 : 0
-        const yw = wrote.has(y.into.id) ? 1 : 0
-        if (xw !== yw) return yw - xw
-        return y.hit / y.total - x.hit / x.total
+      const o = pairOverlap(live[i].block, live[j].block)
+      if (!o) continue
+      let keepFirst = o.onlyX.length > o.onlyY.length
+      if (last === live[i].id) keepFirst = true
+      else if (last === live[j].id) keepFirst = false
+      out.push({
+        a: keepFirst ? live[i] : live[j],
+        b: keepFirst ? live[j] : live[i],
+        shared: o.shared,
+        keepOnly: keepFirst ? o.onlyX : o.onlyY,
+        dropOnly: keepFirst ? o.onlyY : o.onlyX,
+        dropDup: keepFirst ? o.hitY : o.hitX,
+        dropTotal: keepFirst ? o.totalY : o.totalX,
       })
-      out.push(ok[0])
     }
   }
   return out
 }
 
-const clipLine = (s, n = 16) => {
-  const t = str(s)
-    .replace(/\*\*|__/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  const head = t.match(/^([^：:]{1,10})[：:]/)
-  if (head) return head[1]
-  return t.length > n ? t.slice(0, n) + '…' : t
+// 一条条目在提示里怎么简称：带 **术语** 的取加粗里那几个字，英文缩写取开头那串，
+// 其余取第一个分隔符之前。逐字截断会把 `estimand 目标量 → estimator 估计量` 切成半句
+const clipLine = (s, n = 12) => {
+  const t = str(s).replace(/\s+/g, ' ').trim()
+  const bold = t.match(/^(?:\*\*|__)([^*_]{1,20})(?:\*\*|__)/)
+  if (bold) return bold[1]
+  const ascii = t.match(/^([A-Za-z][A-Za-z0-9_]{1,20})(?=[\s（(：:,，])/)
+  if (ascii) return ascii[1]
+  const head = t.match(/^([^：:，。；、→]{1,12})[：:，。；、→]/)
+  if (head) return head[1].trim()
+  const plain = t.replace(/\*\*|__/g, '')
+  return plain.length > n ? plain.slice(0, n) + '…' : plain
 }
 
-const restText = (d) => (d.rest.length ? `，${d.src.id} 里只剩「${d.rest.slice(0, 3).map((x) => clipLine(x)).join('」「')}」这几条是它独有的` : `，${d.src.id} 整块都被盖住了`)
+const namesOf = (list, n = 4) => list.slice(0, n).map((x) => clipLine(x)).join('、')
 
-// 写完一块就提示一次：这块把另一块盖住了，那块不删预览里就是两遍
+// 写完一块就提示一次：它和另一块在讲同一批条目，两份留着预览里就是两遍
 const dupWarn = (plan, wrote, id) => {
-  const d = planDupes(plan, wrote || new Set()).find((x) => x.into.id === id || x.src.id === id)
+  const d = planDupes(plan, wrote || new Set()).find((x) => x.a.id === id || x.b.id === id)
   if (!d) return ''
-  if (d.into.id === id)
-    return `⚠ ${d.src.id} 有 ${d.hit}/${d.total} 条跟这块讲的是同一件事${restText(d)} —— 合并要跟着 drop_block ${d.src.id} merged:true，不然预览里是两遍。\n`
-  return `⚠ 这块有 ${d.hit}/${d.total} 条 ${d.into.id} 里已经有了 —— 该改 ${d.into.id}（把补充写进它），别在这边重列一遍。\n`
+  // 模型刚写的就是那块冗余的：让它把补充写进保留的那一块
+  if (d.b.id === id)
+    return `⚠ 这块有 ${d.shared} 条 ${d.a.id} 里已经有了（${namesOf(d.dropDup)}）—— 该把补充写进 ${d.a.id}，别在这边重列一遍。\n`
+  const other = d.b.id
+  if (!d.dropOnly.length)
+    return `⚠ ${other} 已经被这块整个盖住了（${d.shared} 条重合，它没有独有的内容）—— drop_block ${other} merged:true，不然预览里是两遍。\n`
+  return `⚠ ${other} 有 ${d.shared} 条跟这块讲的是同一批（${namesOf(d.dropDup)}）。它还剩「${namesOf(d.dropOnly)}」是独有的 —— 把那几条并进这块再 drop_block ${other} merged:true；或者 rewrite_block ${other} 只留这几条。两份都留着，预览里就是两遍。\n`
 }
 
 const halfMergeText = (ds) =>
   `先别交差：合并只做了一半，预览里会是两遍。\n` +
-  ds.map((d) => `- ${d.into.id} 和 ${d.src.id}：${d.total} 条里 ${d.hit} 条是同一件事${restText(d)}`).join('\n') +
-  `\n合并 = 1 块改写/新增 + N−1 次 drop_block（merged:true）。` +
-  `被盖住的整块直接 drop_block 掉；只剩几条独有的时候，要么把那几条也并进 ${ds[0].into.id} 再删，` +
-  `要么把 ${ds[0].into.id} 里重复的那几条撤回去、让两块各讲各的。这一下没交差。`
+  ds.map(
+    (d) =>
+      `- ${d.b.id} 和 ${d.a.id}：${d.shared} 条在讲同一批（${namesOf(d.dropDup)}）` +
+      (d.dropOnly.length ? `，${d.b.id} 还独有「${namesOf(d.dropOnly)}」` : `，${d.b.id} 已经没有独有的内容`),
+  ).join('\n') +
+  `\n合并 = 1 块改写/新增 + N−1 次 drop_block（merged:true）：把独有那几条并进 ${ds[0].a.id}，` +
+  `再 drop_block ${ds[0].b.id} merged:true；或者 rewrite_block ${ds[0].b.id} 只留它独有的那几条，两块不再重列。这一下没交差。`
 
 /* ---------- 术语表：该并进原文那一块，不该单开一块 ---------- */
 

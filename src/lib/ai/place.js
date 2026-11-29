@@ -197,7 +197,10 @@ function itemOverlap(list, note) {
   const out = []
   list.forEach((b, i) => {
     const mine = (arr(b.items).length ? arr(b.items) : [b.question, b.text]).map(str).filter((t) => t.length >= 4)
-    if (mine.length < 2) return
+    // 清单块要命中 2 条才算「同一批词」；一整段叙述只要够长，命中 1 条就够——
+    // 模型改写那段话的另一种说法时，段落里的术语和原块那几条常常正好对上一条
+    const need = mine.length >= 2 ? 2 : mine.length === 1 && mine[0].length >= 24 ? 1 : 0
+    if (!need) return
     for (const o of olds) {
       if (o.id === b.id) continue
       const theirs = (arr(o.items).length ? arr(o.items) : [o.term, o.text, o.question]).map(str).filter(Boolean)
@@ -210,7 +213,7 @@ function itemOverlap(list, note) {
         const shared = [...abbrOf({ text: t })].some((a) => theirAbbr.has(a))
         if (shared || theirs.some((x) => pairScore(f, flatOf({ text: x })) > 0.55)) hit++
       }
-      if (hit >= 2) {
+      if (hit >= need) {
         out.push({ i, block: b, old: o, hit })
         break
       }

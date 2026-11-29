@@ -21,6 +21,7 @@ import {
 } from './schema.js'
 import { topicCatalog, topicExists, fallbackTopicId } from './topics.js'
 import { systemFor } from './skills/index.js'
+import { flatOf, pairScore } from './block-edit.js'
 
 /* ---------- 段落归属 ---------- */
 
@@ -275,8 +276,20 @@ function reviseTools(allowSplit) {
       type: 'function',
       function: {
         name: 'drop_block',
-        description: '删掉一块：重复的、没用的、已经合并进别块的。',
-        parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+        description:
+          '删掉一块：重复的、没用的、已经合并进别块的。合并去重（内容并进新块、老块作废）一定要带 merged:true —— 那种删除默认跟着勾上；真删内容的默认不勾，要人手动点。',
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            merged: {
+              type: 'boolean',
+              description: '删它是因为内容已经并进另一块（去重），不是因为没信息',
+            },
+            why: { type: 'string', description: '一句话：并进了哪一块，或者为什么没用' },
+          },
+          required: ['id'],
+        },
       },
     },
   ]
@@ -423,8 +436,18 @@ function runReviseTool(ctx, name, raw) {
     const [e] = plan.splice(at, 1)
     // 这轮刚加的块还没真进笔记，撤掉就等于没加
     if (e.op === 'add') return reply('那块是这轮刚加的，已撤掉。', '🗑 撤销刚加的块')
-    ctx.drops.push({ op: 'drop', id: e.id, block: e.old || e.block })
-    return reply(`已删掉 ${e.id}。`, '🗑 删一块')
+    const merged = args.merged === true || str(args.merged) === 'true'
+    ctx.drops.push({
+      op: 'drop',
+      id: e.id,
+      section: e.section || '',
+      block: e.old || e.block,
+      merged,
+      why: str(args.why),
+    })
+    return merged
+      ? reply(`已把 ${e.id} 标成「并进别的块」—— 这块默认跟着勾上。`, '🔗 合并去重')
+      : reply(`已删掉 ${e.id}。`, '🗑 删一块')
   }
 
   if (name === 'split_note') {
@@ -459,6 +482,53 @@ function runReviseTool(ctx, name, raw) {
   }
 
   return reply(`没有叫 ${name} 的工具。`, '⚠ 工具不存在')
+}
+
+// 合并去重的那一半：内容并进新块、老块作废。模型该在 drop_block 上打 merged，
+// 它忘了的话这里按字面兜一层 —— 老块的字面基本都落在新块里，说明它是「并进去」而不是「删内容」。
+// 只在同一个小节内比：跨小节撞词多半是巧合，误勾会把真删的内容悄悄抹掉
+const unitsOf = (b) => {
+  const out = []
+  for (const it of arr(b.items)) out.push(String(it))
+  for (const r of arr(b.rows)) out.push(`${r.k || ''}${r.a || ''}${r.b || ''}`)
+  for (const k of ['text', 'term', 'question', 'answer', 'latex', 'detail', 'cause', 'avoid'])
+    if (b[k]) out.push(String(b[k]))
+  return out.map((x) => stripMark(x).trim()).filter((x) => x.length >= 8)
+}
+
+export function coversAsMerged(oldBlock, newBlocks) {
+  const t = flatOf(oldBlock || {})
+  if (!t) return false
+  for (const nb of arr(newBlocks)) {
+    if (!nb) continue
+    if (pairScore(t, flatOf(nb)) >= 0.5) return true
+    for (const u of unitsOf(nb)) if (pairScore(t, u) >= 0.5) return true
+  }
+  return false
+}
+
+// 合并只做了一半：新加 / 改写的块跟原文里还留着的块讲同一件事 —— 那样写完预览里就会出现两遍。
+// 面板拿它当写前提示，不替用户决定删（删内容得他自己点）
+export function leftoverMerges(note, ops) {
+  const news = arr(ops).filter((o) => (o.op === 'add' || o.op === 'replace') && o.block)
+  if (!news.length) return []
+  const gone = new Set(
+    arr(ops)
+      .filter((o) => (o.op === 'drop' && o.checked) || (o.op === 'replace' && o.checked))
+      .map((o) => o.id),
+  )
+  const rest = arr(note?.blocks).filter((b) => b.type !== 'heading' && !gone.has(b.id))
+  const out = []
+  for (const b of rest) {
+    const t = flatOf(b)
+    if (!t || t.length < 8) continue
+    const hit = news.some(
+      (n) =>
+        pairScore(t, flatOf(n.block)) >= 0.5 || unitsOf(n.block).some((u) => pairScore(t, u) >= 0.5),
+    )
+    if (hit) out.push(b)
+  }
+  return out
 }
 
 // 计划 → ops。挪回原段的不算挪（否则落库时会被当成「没变」而丢掉顺序）

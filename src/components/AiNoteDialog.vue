@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { loadAI, isAiReady, reviseNote, applyOps, diagnose, SECTIONS } from '../lib/ai.js'
+import { loadAI, isAiReady, reviseNote, applyOps, diagnose, coversAsMerged, leftoverMerges, SECTIONS } from '../lib/ai.js'
 import BlockView from './BlockView.vue'
 import AiThink from './AiThink.vue'
 import AiSpin from './AiSpin.vue'
@@ -108,9 +108,20 @@ const customSecs = computed(() => {
 // 结构诊断：面板上先给用户看一遍「哪里歪了」，也顺便解释 AI 动手的依据
 const diag = computed(() => (work.value ? diagnose(work.value) : null))
 
-// 改动和新增默认勾上，删除默认不勾 —— 抹内容得人手点一下
-const decorate = (ops) =>
-  ops.map((o) => ({ ...o, checked: o.op === 'replace' || o.op === 'add' || o.op === 'move' }))
+// 改动和新增默认勾上，纯删除默认不勾 —— 抹内容得人手点一下。
+// 例外是「合并去重」那种删除：内容已经搬进新块了，不勾等于同一批内容留两遍，所以默认跟着勾上
+const decorate = (ops) => {
+  const news = ops.filter((o) => (o.op === 'add' || o.op === 'replace') && o.block)
+  return ops.map((o) => {
+    const merged =
+      o.op === 'drop' &&
+      Boolean(
+        o.merged ||
+          news.some((n) => n.section === o.section && coversAsMerged(o.block, [n.block])),
+      )
+    return { ...o, merged, checked: o.op !== 'drop' || merged }
+  })
+}
 
 const run = async (preset) => {
   const ins = String(preset ?? instruction.value).trim()
@@ -157,12 +168,19 @@ const run = async (preset) => {
     rows.value = decorate(r.ops)
     rounds.value = [...rounds.value, ins]
     instruction.value = ''
-    const moved = r.ops.filter((o) => o.op === 'move').length
-    const wrote = r.ops.filter((o) => o.op === 'replace').length
-    const added = r.ops.filter((o) => o.op === 'add').length
-    const cut = r.ops.filter((o) => o.op === 'drop').length
-    const total = moved + wrote + added + cut
-    const tally = [moved && `挪 ${moved}`, wrote && `改 ${wrote}`, added && `新 ${added}`, cut && `删 ${cut}`]
+    const moved = rows.value.filter((o) => o.op === 'move').length
+    const wrote = rows.value.filter((o) => o.op === 'replace').length
+    const added = rows.value.filter((o) => o.op === 'add').length
+    const merged = rows.value.filter((o) => o.op === 'drop' && o.merged).length
+    const cut = rows.value.filter((o) => o.op === 'drop' && !o.merged).length
+    const total = moved + wrote + added + merged + cut
+    const tally = [
+      moved && `挪 ${moved}`,
+      wrote && `改 ${wrote}`,
+      added && `新 ${added}`,
+      merged && `并 ${merged}`,
+      cut && `删 ${cut}`,
+    ]
       .filter(Boolean)
       .join(' / ')
     if (r.reply) stepChat(r.reply, false)
@@ -180,8 +198,12 @@ const run = async (preset) => {
 }
 
 const counts = computed(() => {
-  const c = { keep: 0, move: 0, replace: 0, add: 0, drop: 0 }
-  for (const r of rows.value) if (r.op in c) c[r.op]++
+  const c = { keep: 0, move: 0, replace: 0, add: 0, drop: 0, merge: 0 }
+  for (const r of rows.value) {
+    if (!(r.op in c)) continue
+    c[r.op]++
+    if (r.op === 'drop' && r.merged) c.merge++
+  }
   return c
 })
 
@@ -193,6 +215,9 @@ const visibleRows = computed(() => (showKeep.value ? rows.value : rows.value.fil
 const pickable = computed(() => rows.value.filter((r) => r.op !== 'keep'))
 const unchecked = computed(() => pickable.value.filter((r) => !r.checked).length)
 const setAll = (v) => pickable.value.forEach((r) => (r.checked = v))
+
+// 合并只做了一半：新块的活跟原文里还没删的块重复 —— 提示一句，删不删他自己点
+const halfMerges = computed(() => leftoverMerges(work.value, rows.value))
 
 const secName = (id) => (SECTIONS.find((s) => s.id === id) || SECTIONS[0]).title
 
@@ -254,8 +279,8 @@ const apply = () => {
       </div>
 
       <p class="ai-tip">
-        说一句要怎么改，AI 把这篇当一份稿子重排。改动会先列出来（挪 / 改 / 新 / 删），你勾哪些就写哪些；
-        懒得逐个勾就点「全部接受」（删除默认不勾，抹内容得自己点一下）。
+        说一句要怎么改，AI 把这篇当一份稿子重排。改动会先列出来（挪 / 改 / 新 / 并 / 删），你勾哪些就写哪些；
+        懒得逐个勾就点「全部接受」（纯删除默认不勾，抹内容得自己点一下；合并去重那种「并」算半个改写，默认勾着）。
         段落标题由程序按「核心结论 / 推导 / 高频问法 / 坑 / 待补」重新生成，你自己加的小节会被并回去。
         默认允许 AI 用自己知道的东西补空白处（「库外知识」默认勾着，补进去的块会单独标出来）；只想重排现有内容就把它勾掉。
       </p>
@@ -335,7 +360,8 @@ const apply = () => {
         <div v-if="rows.length" class="ai-hint ai-hint-bar">
           <span>
             共 {{ rows.length }} 块 —— 挪 {{ counts.move }} / 改 {{ counts.replace }} / 新
-            {{ counts.add }} / 删 {{ counts.drop }} / 留 {{ counts.keep }}，勾上的才写进去。
+            {{ counts.add }} / 并 {{ counts.merge }} / 删 {{ counts.drop - counts.merge }} / 留
+            {{ counts.keep }}，勾上的才写进去。
             <template v-if="titleHint">标题会改成「{{ titleHint }}」。</template>
             <template v-if="unchecked">还有 {{ unchecked }} 处没勾。</template>
           </span>
@@ -354,8 +380,11 @@ const apply = () => {
           </span>
         </div>
 
-        <p v-if="advice" class="ai-msg"><strong>跨笔记：</strong>{{ advice }}</p>
-        <p v-if="related.length" class="ai-tip ai-rel">
+        <p v-if="halfMerges.length" class="ai-msg">
+          合并只做了一半：这轮加 / 改的块跟原文里 {{ halfMerges.length }} 块讲的是同一件事，但那几块没删
+          —— 现在写进去会各留两遍。要合并就把对应的「并」勾上。
+        </p>
+        <p v-if="advice" class="ai-msg"><strong>跨笔记：</strong>{{ advice }}</p>        <p v-if="related.length" class="ai-tip ai-rel">
           这篇旁边还有：{{ related.map((r) => r.title).join('、') }}
         </p>
 
@@ -417,13 +446,24 @@ const apply = () => {
                 <template v-else>
                   <input v-model="r.checked" type="checkbox" />
                   <span>{{
-                    r.op === 'replace' ? '改' : r.op === 'move' ? '移' : r.op === 'add' ? '新' : '删'
+                    r.op === 'replace'
+                      ? '改'
+                      : r.op === 'move'
+                        ? '移'
+                        : r.op === 'add'
+                          ? '新'
+                          : r.merged
+                            ? '并'
+                            : '删'
                   }}</span>
                 </template>
               </div>
               <div class="df-body">
                 <p v-if="r.op === 'move'" class="df-from">
                   {{ secName(r.oldSection) }} → {{ secName(r.section) }}
+                </p>
+                <p v-if="r.op === 'drop' && r.why" class="df-from">
+                  {{ r.merged ? '并进别的块' : '删掉' }} · {{ r.why }}
                 </p>
                 <p v-if="r.outside" class="df-out">库外知识 · 这篇里原来没有</p>
                 <BlockView v-if="r.op === 'keep' || r.op === 'drop'" :block="r.block" expand />

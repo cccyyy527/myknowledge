@@ -561,8 +561,7 @@ const doSave = () => {
   <div class="ask">
     <div class="ask-bar">
       <p class="ai-tip">
-        先在你的笔记里找答案。笔记里没有、AI 自己知道的那部分会单独放在「AI 补充」里。现在库里
-        {{ stats.notes }} 篇 / {{ stats.blocks }} 个知识块。
+        库里 {{ stats.notes }} 篇 / {{ stats.blocks }} 个知识块
       </p>
       <label class="ask-strict" :class="{ on: strict }">
         <input type="checkbox" v-model="strict" />

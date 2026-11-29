@@ -414,10 +414,6 @@ const KIND = { conflict: '矛盾', dupe: '重复', gap: '缺环' }
 
 <template>
   <div class="ai-cross">
-    <p class="ai-tip">
-      勾几篇（最多 6 篇），直接问它们一句话：<strong>哪里对不上、哪里讲重了、哪篇该拆、哪篇该并</strong>。AI 先给结论，再给一张能点的清单——归位、合并、改写、删块、拆篇、并篇，你勾哪条它才做哪条，做完能撤销。
-    </p>
-
     <!-- 改动历史：面板重开、切去笔记看一圈回来，记录都还在，撤销随时点得到 -->
     <details v-if="runs.length" class="xg-runs" :open="runsOpen" @toggle="runsOpen = $event.target.open">
       <summary>跨笔记改动历史（{{ runs.length }}）</summary>

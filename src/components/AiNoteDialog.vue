@@ -278,13 +278,6 @@ const apply = () => {
         <button class="ai-x" @click="emit('close')">×</button>
       </div>
 
-      <p class="ai-tip">
-        说一句要怎么改，AI 把这篇当一份稿子重排。改动会先列出来（挪 / 改 / 新 / 并 / 删），你勾哪些就写哪些；
-        懒得逐个勾就点「全部接受」（纯删除默认不勾，抹内容得自己点一下；合并去重那种「并」算半个改写，默认勾着）。
-        段落标题由程序按「核心结论 / 推导 / 高频问法 / 坑 / 待补」重新生成，你自己加的小节会被并回去。
-        默认允许 AI 用自己知道的东西补空白处（「库外知识」默认勾着，补进去的块会单独标出来）；只想重排现有内容就把它勾掉。
-      </p>
-
       <div v-if="diag && diag.total" class="ai-struct">
         <span v-for="s in diag.sections" :key="s.id" class="st-seg" :class="{ empty: !s.count }">
           {{ s.title }}<i class="st-n">{{ s.count }}</i>

@@ -37,7 +37,7 @@ export async function imageToDataUrl(source, { maxSide = 1600, quality = 0.85 } 
 
 const OCR_SYSTEM = `你帮人把图里的内容抄成能编辑的东西，图多半是统计 / 机器学习公式的截图。
 只输出一个 JSON 对象，不要解释、不要 Markdown 代码围栏：
-- 图里是公式：{"kind":"formula","latex":"...","text":"一句话说这是什么"}
+- 图里是公式：{"kind":"formula","title":"一句话说这条公式在算什么","latex":"...","text":"变量是什么意思"}
 - 图里是文字 / 表格 / 代码：{"kind":"text","text":"按原样抄，保留换行"}
 
 latex 用单反斜杠，不要用 $ 包裹，不要 \\begin{equation} 这类环境。
@@ -66,6 +66,7 @@ export async function ocrImage({ src, cfg } = {}) {
   const data = pickJson(text)
   return {
     kind: data.kind === 'text' ? 'text' : 'formula',
+    title: str(data.title),
     latex: str(data.latex),
     text: str(data.text),
   }

@@ -176,7 +176,7 @@ const sections = computed(() => {
 const ADD = [
   ['heading', '小标题', { level: 3, text: '' }],
   ['definition', '概念', { term: '', text: '', detail: '' }],
-  ['formula', '公式', { latex: '', text: '' }],
+  ['formula', '公式', { title: '', latex: '', text: '' }],
   ['comparison', '对比', { left: '方案 A', right: '方案 B', rows: [{ k: '', a: '', b: '' }] }],
   ['qa', '问答', { question: '', answer: '' }],
   ['pitfall', '坑', { text: '', cause: '', avoid: '' }],

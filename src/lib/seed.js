@@ -192,12 +192,14 @@ export const DEMO_NOTE = {
     {
       id: bid(),
       type: 'formula',
+      title: 'CUPED 的系数与调整后指标',
       latex: '\\theta=\\frac{\\operatorname{Cov}(X,Y)}{\\operatorname{Var}(X)},\\qquad Y^{\\text{cv}}=Y-\\theta\\,(X-\\bar X)',
       text: 'θ 是让 Var(Y − θX) 最小的系数，本质上就是 Y 对 X 做一次不含截距的回归，取残差作为新指标。X̄ 用全样本均值，保证期望不变。',
     },
     {
       id: bid(),
       type: 'formula',
+      title: '降方差的比例',
       latex: '\\operatorname{Var}(Y^{\\text{cv}})=\\operatorname{Var}(Y)\\,(1-\\rho^2)',
       text: '所以“降方差”这件事完全取决于 X 与 Y 的相关性。X 选得不好，ρ 接近 0，做了等于白做。',
     },

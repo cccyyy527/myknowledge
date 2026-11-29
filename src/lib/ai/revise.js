@@ -15,6 +15,8 @@ import {
   secOk,
   homeSection,
   qaHalf,
+  formulaBare,
+  FORMULA_BARE,
   BLOCK_ARG,
   AFTER_ARG,
   OUTSIDE_ARG,
@@ -161,6 +163,14 @@ export function diagnose(note) {
         `一句断言留在这儿，其余拆出去（拆开后每块单独拿出来都成立才拆，一句断言加一句理由不算两件事）；并列的几条改成一块 bulletList，一条一句`,
     )
   if (walls.length > 3) flags.push(`另有 ${walls.length - 3} 块也是一段塞了好几件事 —— 同样处理`)
+
+  // 裸公式：页面上只有一个式子，没有一行说它在算什么。读者第一眼得自己反推
+  const bares = rows.filter((r) => formulaBare(r.block))
+  if (bares.length)
+    flags.push(
+      `${bares.map((r) => r.block.id).join('、')} 是光秃秃的公式 —— 只有 LaTeX，没有一行说它在算什么。` +
+        `用 rewrite_block 把整块重吐一次、带上 title：这条式子在算什么、左边是什么、右边各项是什么；text 留给变量含义`,
+    )
 
   for (const s of sections) {
     if (!s.count) continue
@@ -446,9 +456,10 @@ const QA_HALF = '问答卡只有问题、没有答法，用户点开是一张空
 
 /* ---------- 块内可定位的文本：patch_block 靠它做「原文匹配 → 写回某个字段」 ---------- */
 
-// 顺序按一块读下来的样子排：概念卡先术语、问答先问题、公式先 latex
+// 顺序按一块读下来的样子排：概念卡先术语、问答先问题、公式先标题
 const LINE_FIELDS = [
   ['term', '术语'],
+  ['title', '标题'],
   ['question', '问题'],
   ['latex', '公式'],
   ['text', '正文'],
@@ -753,6 +764,7 @@ function runReviseTool(ctx, name, raw) {
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没写进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
+    if (formulaBare(got.block)) return reply(FORMULA_BARE, '⚠ 公式没有标题')
     // 原块本来就是术语表 → 那是在整理它自己，不拦；
     // 原块是正文 → 把它改写成术语表会丢内容，连它自己那句一起算，提示并回原文
     if (glossaryOf(e.old || e.block).length < 2) {
@@ -835,6 +847,9 @@ function runReviseTool(ctx, name, raw) {
         '⚠ 改完变空，已回滚',
       )
     if (qaHalf(ok.block)) return reply(`${QA_HALF}这一下会把答法掏空，已回滚。`, '⚠ 问答卡会被改空')
+    // 老数据可能本来就没标题：这种情况不拦（否则任何一次局部修改都会被卡住），只说一声
+    if (str((e.old || e.block)?.title) && formulaBare(ok.block))
+      return reply(`${FORMULA_BARE}这一下把标题掏空了，已回滚。`, '⚠ 公式标题会被改空')
 
     // 改一小段也能把一块改成「术语表」：原块本来不是表才查，查到了就退回
     if (glossaryOf(e.old || e.block).length < 2) {
@@ -862,6 +877,7 @@ function runReviseTool(ctx, name, raw) {
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没加进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
+    if (formulaBare(got.block)) return reply(FORMULA_BARE, '⚠ 公式没有标题')
     const verdict = addsVerdict(plan, args.adds, got.block)
     if (verdict) return reply(addsBounce(plan, verdict), '⚠ 这块不是新信息')
     const glBad = glossaryReject(plan, got.block, '')

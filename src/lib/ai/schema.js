@@ -16,7 +16,7 @@ export const BLOCK_SPEC = `
 可用块类型与字段（只准用这些 type）：
 - paragraph   { text }                          一段叙述
 - definition  { term, text, detail }            概念卡：术语 / 一句话定义 / 展开（detail 可空）
-- formula     { latex, text }                   公式：LaTeX（单反斜杠、不要 $）+ 变量或解读
+- formula     { title, latex, text }            公式：title 一句话说这条在算什么 / latex / text 变量或解读
 - comparison  { left, right, rows:[{k,a,b}] }   对比卡：左右两个方案 + 对比行
 - qa          { question, answer }              问答卡：面试官原话 + 你的答法
 - pitfall     { text, cause, avoid }            坑卡：现象 / 原因 / 怎么避免
@@ -26,6 +26,8 @@ export const BLOCK_SPEC = `
 - code        { text }                          代码
 - todo        { text }                          还没查清的占位
 不要输出 heading 块，段落由程序按 section 字段自动生成。
+
+**formula 的 title 必填。** 一条公式摆在页面上，读者第一眼要能知道它在算什么——title 就是那行小标题（「ATE 按处理状态加权」「CUPED 的方差缩减比例」）。text 讲变量和前提，不能拿它代替 title：只给 latex 是一堵墙，读者得自己反推这条式子在算啥。
 
 text / answer / detail 这些长文本字段里可以用 \\n 换行，界面上会真的断行。适合「一句话结论 + 换行 + 一句限定」这种两行式写法；但别用换行去模仿表格或多级缩进，那属于该拆块的情况。**换行也不等于拆开**：一段里连着四五句话，那是四五件事，该拆块或改成 bulletList，不是插几个 \\n 让它看起来分行了。
 关键字可以用 **两个星号** 加粗，行内术语可以用 \`反引号\` 标成代码。加粗只留给真正要扫一眼的关键词，一段里别超过两处。
@@ -105,6 +107,7 @@ export function normalizeBlocks(list) {
       b.text = stripMark(raw.text)
       b.detail = stripMark(raw.detail)
     } else if (type === 'formula') {
+      b.title = stripMark(raw.title)
       b.latex = str(raw.latex)
       b.text = stripMark(raw.text)
     } else if (type === 'comparison') {
@@ -199,6 +202,14 @@ export const homeSection = (type, section) => {
 // 只有问题、没有答法的问答卡是半成品：落库后就是一张点开空白的卡
 export const qaHalf = (b) => b?.type === 'qa' && !str(b.answer)
 
+// 一条光秃秃的公式：页面上只有一个式子，读者得自己反推它在算什么。
+// 跟「问答卡必须有答法」是同一类不变量 —— 块本身是完整的，缺的是那句「这是什么」
+export const formulaBare = (b) => b?.type === 'formula' && !str(b.title)
+
+export const FORMULA_BARE =
+  '公式缺 title：读者看到一个式子，不知道它在算什么。补一行「这条公式在算什么」（例如「ATE 按处理状态加权」），不是把 text 里的变量解释搬上来。'
+
+
 // 与 BLOCK_SPEC 一一对应：这里只列字段名，怎么填靠 system 里那段说明
 export const BLOCK_ARG = {
   type: 'object',
@@ -207,6 +218,7 @@ export const BLOCK_ARG = {
     type: { type: 'string', enum: [...VALID] },
     text: { type: 'string' },
     term: { type: 'string' },
+    title: { type: 'string', description: 'formula 必填：一句话说这条公式在算什么（会渲染成式子下面的小标题）' },
     detail: { type: 'string' },
     latex: { type: 'string' },
     left: { type: 'string' },

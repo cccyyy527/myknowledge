@@ -119,7 +119,7 @@ const doInsert = (type) => {
   emit(
     'insert',
     type === 'formula'
-      ? { type: 'formula', latex: r.latex, text: r.text }
+      ? { type: 'formula', title: r.title, latex: r.latex, text: r.text }
       : { type: 'paragraph', text: r.text },
   )
   close()
@@ -181,9 +181,10 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
       <div v-if="result" class="ed-ocr">
         <template v-if="result.kind === 'formula'">
           <p class="ed-hint">识别成公式了，核对一下 LaTeX（可以直接改）：</p>
+          <input v-model="result.title" class="inp" placeholder="这条公式在算什么（必填，会当小标题）" />
           <textarea v-model="result.latex" class="inp inp-mono inp-text" rows="3" />
           <div v-if="math" class="ed-preview" v-html="math"></div>
-          <input v-model="result.text" class="inp" placeholder="一句话说这是什么（可选）" />
+          <input v-model="result.text" class="inp" placeholder="变量是什么意思（可选，会当图注）" />
           <div class="ed-ocr-acts">
             <button class="chip-btn" @click="doInsert('formula')">+ 插入公式块</button>
             <button class="chip-btn" @click="doInsert('paragraph')">+ 当段落插入</button>

@@ -234,6 +234,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 .blk-formula { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
 .formula-body { overflow-x: auto; overflow-y: hidden; }
 .formula-body :where(.katex-display) { margin: 0; }
+.formula-title { font-weight: 600; font-size: 13.5px; color: var(--ink); margin-bottom: 8px; }
 .blk-formula figcaption { margin-top: 8px; font-size: 12.5px; color: var(--ink-2); }
 
 .blk-img { margin: 0; }

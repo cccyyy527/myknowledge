@@ -61,6 +61,7 @@ const BLOCK_SCHEMA = {
     },
     text: { type: 'string' },
     term: { type: 'string' },
+    title: { type: 'string', description: 'formula 块必填：一句话说这条公式在算什么' },
     detail: { type: 'string' },
     latex: { type: 'string' },
     question: { type: 'string' },

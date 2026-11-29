@@ -213,6 +213,7 @@ const LABELS = {
     </template>
 
     <template v-else-if="block.type === 'formula'">
+      <input v-model="block.title" class="inp" placeholder="这条公式在算什么（会当小标题）" />
       <input v-model="block.latex" class="inp inp-mono" placeholder="LaTeX，例如 \operatorname{Var}(Y)" />
       <div v-if="preview" class="ed-preview" v-html="preview"></div>
       <textarea v-model="block.text" v-grow class="inp inp-text" rows="2" placeholder="变量说明 / 解读" />

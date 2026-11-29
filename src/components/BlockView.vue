@@ -88,6 +88,7 @@ const defDetailHtml = computed(() => (props.block.type === 'definition' ? htmlOf
 // 加粗不是纯文本块才有的待遇：标题、步骤、对比表、坑、公式图注里的 **也一样要认
 const textHtml = computed(() => htmlOf(props.block.text))
 const termHtml = computed(() => htmlOf(props.block.term))
+const formulaTitleHtml = computed(() => htmlOf(props.block.title))
 
 const onLinkClick = (e) => {
   const el = e.target.closest?.('.qa-cite, .note-link')
@@ -109,6 +110,7 @@ const onLinkClick = (e) => {
   </aside>
 
   <figure v-else-if="block.type === 'formula'" class="blk-formula">
+    <div v-if="block.title" class="formula-title rt" v-html="formulaTitleHtml"></div>
     <div class="formula-body" v-html="html"></div>
     <figcaption v-if="block.text" class="rt" v-html="textHtml"></figcaption>
   </figure>

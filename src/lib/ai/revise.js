@@ -122,6 +122,22 @@ export function diagnose(note) {
   }
   if (dupes.length) flags.push(`${dupes.length} 组块开头一模一样 —— 可能是重复块`)
 
+  // 术语表：一张「缩写 → 全名」的表，表里的概念别处已经讲过 —— 那是重复，该并进第一次提到它的那一块
+  for (const r of rows) {
+    const terms = glossaryOf(r.block)
+    if (terms.length < 2) continue
+    const els = []
+    for (const o of rows) {
+      if (o.block.id === r.block.id) continue
+      const t = looseOf(o.block)
+      for (const x of terms) if (!els.includes(x) && hasTerm(t, x)) els.push(x)
+    }
+    if (els.length >= 2)
+      flags.push(
+        `「${secTitle(r.section)}」那是个术语表（${els.slice(0, 4).join(' / ')}），这些概念别处已经讲过 —— 全称该并进第一次提到它的那一块，不必单开一张表`,
+      )
+  }
+
   const long = rows.filter((r) => {
     const t = str(r.block.text || r.block.answer)
     return t.length > 320 && !t.includes('\n')
@@ -259,7 +275,8 @@ function reviseTools(allowSplit) {
       type: 'function',
       function: {
         name: 'add_block',
-        description: '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。',
+        description:
+          '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。术语全称 / 别名 / 读法这类补充不算新增 —— 并进第一次提到它的那一块（rewrite_block 在括号里补一句），不要单开术语表。',
         parameters: {
           type: 'object',
           properties: {
@@ -357,7 +374,42 @@ const cleanBlock = (raw, section, isNew = false) => {
 
 const QA_HALF = '问答卡只有问题、没有答法，用户点开是一张空卡。补上 answer（面试里该怎么答、踩过什么）再调一次；只想占个位就改用 todo 块。'
 
+// 工具改完只回一句「已改写 e1」，模型就看不到它现在接不接得上下文 ——
+// 规则里那句「每步之间看一眼新状态」得真给它看：目标块前后各带一块
+const nearby = (plan, id, span = 1) => {
+  const i = plan.findIndex((x) => x.id === id)
+  if (i < 0) return ''
+  return plan
+    .slice(Math.max(0, i - span), i + span + 1)
+    .map((x) => {
+      const t = blockText(x.block)
+        .replace(/\*\*|__/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 60)
+      return `${x.id === id ? '▶' : '·'} ${x.id}[${secTitle(x.section)}] ${t}`
+    })
+    .join('\n')
+}
+
 const reply = (content, summary = '') => ({ content, summary })
+
+// 术语表是最常见的「该改却新开一块 / 该并在原文里却重列一遍」：
+// 缩写这篇里明明出现过，全称在那一块的括号里补一句就行
+const glossaryReject = (plan, block, exceptId = '') => {
+  const gl = glossaryTargets(plan, block, exceptId)
+  const seenTerms = [...new Set(gl.hits.flatMap((h) => h.terms))]
+  if (seenTerms.length < 2) return null
+  const names = gl.hits.map((h) => h.id).join('、')
+  const first = gl.hits[0]
+  const shown = gl.terms.slice(0, 4).join(' / ') + (gl.terms.length > 4 ? ' 等' : '')
+  return reply(
+    `这块是一张术语表（${shown}），它讲的是这篇里已经有的东西：${seenTerms.slice(0, 4).join('、')} 分别在 ${names} 里出现过。` +
+      `全称不该单开一张表 —— 用 rewrite_block 把「${first.terms[0]}（英文全名，中文叫法）」直接补进 ${first.id} 原来那句话的括号里，其余几条同样并在第一次提到它的那一块。` +
+      `这一下没写进去。`,
+    '⚠ 术语表该并进原文',
+  )
+}
 
 function runReviseTool(ctx, name, raw) {
   const args = raw && typeof raw === 'object' ? raw : {}
@@ -385,7 +437,10 @@ function runReviseTool(ctx, name, raw) {
     }
     e.section = section
     insertPlanned(plan, e, str(args.after).trim())
-    return reply(`已把 ${e.id} 挪到「${secTitle(section)}」。`, `↔ 挪一块 → ${secTitle(section)}`)
+    return reply(
+      `已把 ${e.id} 挪到「${secTitle(section)}」。现在这一带：\n${nearby(plan, e.id)}`,
+      `↔ 挪一块 → ${secTitle(section)}`,
+    )
   }
 
   if (name === 'rewrite_block') {
@@ -395,6 +450,12 @@ function runReviseTool(ctx, name, raw) {
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没写进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
+    // 原块本来就是术语表 → 那是在整理它自己，不拦；
+    // 原块是正文 → 把它改写成术语表会丢内容，连它自己那句一起算，提示并回原文
+    if (glossaryOf(e.old || e.block).length < 2) {
+      const glBad = glossaryReject(plan, got.block)
+      if (glBad) return glBad
+    }
     // 新建的块本来就还没进笔记，改写它不用记 old
     if (e.op !== 'add') {
       if (!e.old || e.op === 'keep') e.old = { ...e.block }
@@ -404,7 +465,7 @@ function runReviseTool(ctx, name, raw) {
     e.section = got.section
     if (args.outside === true) e.outside = true
     return reply(
-      `已改写 ${e.id}。`,
+      `已改写 ${e.id}。现在这一带：\n${nearby(plan, e.id)}`,
       `✏ 改写一块（${TYPE_NAME[got.block.type] || got.block.type}）`,
     )
   }
@@ -416,6 +477,8 @@ function runReviseTool(ctx, name, raw) {
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没加进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
+    const glBad = glossaryReject(plan, got.block)
+    if (glBad) return glBad
     const e = {
       id: `pending-${++ctx.seq}`,
       section: got.section,
@@ -426,7 +489,7 @@ function runReviseTool(ctx, name, raw) {
     }
     insertPlanned(plan, e, str(args.after).trim())
     return reply(
-      `已在「${secTitle(e.section)}」加了 1 块，临时 id 是 ${e.id}（后面还要动它就用这个 id）。`,
+      `已在「${secTitle(e.section)}」加了 1 块，临时 id 是 ${e.id}（后面还要动它就用这个 id）。现在这一带：\n${nearby(plan, e.id)}`,
       `➕ 新增一块 → ${secTitle(e.section)}`,
     )
   }
@@ -445,9 +508,12 @@ function runReviseTool(ctx, name, raw) {
       merged,
       why: str(args.why),
     })
+    // 删完它两侧的块这会儿贴在一起了，得让模型看见接不接得上
+    const cut = plan[Math.max(0, at - 1)] || plan[at] || null
+    const around = cut ? `\n现在这一带：\n${nearby(plan, cut.id)}` : ''
     return merged
-      ? reply(`已把 ${e.id} 标成「并进别的块」—— 这块默认跟着勾上。`, '🔗 合并去重')
-      : reply(`已删掉 ${e.id}。`, '🗑 删一块')
+      ? reply(`已把 ${e.id} 标成「并进别的块」—— 这块默认跟着勾上。${around}`, '🔗 合并去重')
+      : reply(`已删掉 ${e.id}。${around}`, '🗑 删一块')
   }
 
   if (name === 'split_note') {
@@ -494,6 +560,80 @@ const unitsOf = (b) => {
   for (const k of ['text', 'term', 'question', 'answer', 'latex', 'detail', 'cause', 'avoid'])
     if (b[k]) out.push(String(b[k]))
   return out.map((x) => stripMark(x).trim()).filter((x) => x.length >= 8)
+}
+
+/* ---------- 术语表：该并进原文那一块，不该单开一块 ---------- */
+
+// 一条只是「术语 → 英文全名」的条目：`**ATE**：average treatment effect，平均处理效应。`
+// 等式条目（`ATE = E[Y(1)−Y(0)]`）不算 —— 那是断言，右面是大写公式不是小写英文名
+const TERM_LINE =
+  /^(?:\*\*|__)?(?:([A-Z][A-Z0-9]{1,6})|([\u4e00-\u9fa5]{2,6}))(?:\*\*|__)?\s*[：:=]\s*(?:\*\*|__)?[a-zA-Z][a-z]/
+
+// 只去掉「列表符号 + 空格」：`**ATE**：…` 开头那个 `*` 是加粗不是列表符号，
+// 一起吃掉会让 TERM_LINE 的 `(?:\*\*|__)?` 前缀永远对不上
+const linesOf = (b) => {
+  const out = []
+  for (const x of arr(b?.items)) out.push(str(x))
+  for (const r of arr(b?.rows)) out.push(`${str(r.k)}${str(r.a)}${str(r.b)}`)
+  for (const k of ['text', 'term', 'answer', 'detail'])
+    if (b?.[k]) out.push(str(b[k]))
+  return out
+    .map((x) => x.replace(/^[-*•·]\s+/, '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+}
+
+// 整块是不是一张「术语 → 名字」的表：至少 2 条命中，且过半数条目都只是这种条目
+export function glossaryOf(block) {
+  const lines = linesOf(block)
+  const terms = []
+  for (const l of lines) {
+    if (l.length > 80) continue
+    const m = l.match(TERM_LINE)
+    if (m) terms.push(m[1] || m[2])
+  }
+  if (terms.length < 2 || terms.length * 2 < lines.length) return []
+  return terms
+}
+
+// 「这段文字里提过没提过这个东西」要找边界，`flatOf` 却把标点空白全抹了 ——
+// `用 the ATE 估计` 会被抹成 `用theATE估计`，缩写两侧全是字母，永远判不中。
+// 所以判术语只在原文上做：保留分隔，只去掉会干扰边界的 markdown 星号
+const looseOf = (b) =>
+  [
+    b?.text,
+    b?.term,
+    b?.question,
+    b?.answer,
+    b?.latex,
+    b?.detail,
+    b?.cause,
+    b?.avoid,
+    arr(b?.items).join('\n'),
+    arr(b?.rows).map((r) => `${str(r.k)}${str(r.a)}${str(r.b)}`).join('\n'),
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .replace(/\*\*|__/g, '')
+
+// 英文缩写看两侧有没有紧贴字母数字；中文词没有词边界，抹掉空白后看包含
+const hasTerm = (loose, term) =>
+  /^[A-Za-z0-9]+$/.test(term)
+    ? new RegExp(`(^|[^A-Za-z0-9])${term}([^A-Za-z0-9]|$)`).test(loose)
+    : loose.replace(/\s+/g, '').includes(term)
+
+export function glossaryTargets(plan, block, exceptId = '') {
+  const terms = glossaryOf(block)
+  if (!terms.length) return { terms, hits: [] }
+  const hits = []
+  for (const e of arr(plan)) {
+    if (e.op === 'add' || !e.block) continue
+    if (exceptId && e.id === exceptId) continue
+    const t = looseOf(e.block)
+    if (!t) continue
+    const got = terms.filter((x) => hasTerm(t, x))
+    if (got.length) hits.push({ id: e.id, terms: got })
+  }
+  return { terms, hits }
 }
 
 export function coversAsMerged(oldBlock, newBlocks) {

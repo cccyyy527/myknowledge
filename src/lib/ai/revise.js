@@ -18,6 +18,7 @@ import {
   BLOCK_ARG,
   AFTER_ARG,
   OUTSIDE_ARG,
+  ADDS_ARG,
 } from './schema.js'
 import { topicCatalog, topicExists, fallbackTopicId } from './topics.js'
 import { systemFor } from './skills/index.js'
@@ -293,16 +294,17 @@ function reviseTools(allowSplit) {
       function: {
         name: 'add_block',
         description:
-          '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。术语全称 / 别名 / 读法这类补充不算新增 —— 并进第一次提到它的那一块（用 patch_block 在括号里补一句），不要单开术语表。',
+          '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。调之前先想清楚 adds —— 这块让读者多知道了什么**新**事？想不出来，就说明它该是 patch_block 并进已有的那一块，不是新块。术语全称 / 别名 / 读法 / 换种写法重列这类补充，一律不算新增。',
         parameters: {
           type: 'object',
           properties: {
             section: { type: 'string', enum: SEC_IDS },
             block: BLOCK_ARG,
+            adds: ADDS_ARG,
             after: AFTER_ARG,
             outside: OUTSIDE_ARG,
           },
-          required: ['section', 'block'],
+          required: ['section', 'block', 'adds'],
         },
       },
     },
@@ -483,14 +485,52 @@ const glossaryReject = (plan, block, exceptId = '') => {
   const gl = glossaryTargets(plan, block, exceptId)
   const seenTerms = [...new Set(gl.hits.flatMap((h) => h.terms))]
   if (seenTerms.length < 2) return null
-  const names = gl.hits.map((h) => h.id).join('、')
+  // 表里有、原文里一次都没提过的那几条没有归属地：得说清楚让模型并进正文，
+  // 不然「并在第一次提到它的那一块」这句对它们无从执行，模型只能再开一张表
+  const missing = gl.terms.filter((t) => !seenTerms.includes(t))
   const first = gl.hits[0]
+  const names = gl.hits.map((h) => h.id).join('、')
+  const where = gl.hits.map((h) => `${h.terms.slice(0, 4).join('/')} 在 ${h.id}`).slice(0, 3).join('、')
   const shown = gl.terms.slice(0, 4).join(' / ') + (gl.terms.length > 4 ? ' 等' : '')
   return reply(
-    `这块是一张术语表（${shown}），它讲的是这篇里已经有的东西：${seenTerms.slice(0, 4).join('、')} 分别在 ${names} 里出现过。` +
-      `全称不该单开一张表 —— 用 patch_block 在 ${first.id} 里补：old 照抄「${first.terms[0]}」附近那半句，new 在它后面加上「（英文全名，中文叫法）」；其余几条同样并在第一次提到它的那一块。` +
-      `这一下没写进去。`,
+    `这块是一张术语表（${shown}），讲的都是这篇里已经有的东西：${where}。` +
+      `全称不该单开一张表 —— 用 patch_block 在这几块里就地补：old 照抄「${first.terms[0]}」附近那半句，` +
+      `new 在它后面加上「（英文全名，中文叫法）」；其余几条同样并在第一次提到它的那一块。` +
+      (missing.length
+        ? `「${missing.slice(0, 4).join('、')}」原文里还没出现过 —— 并进相邻那块的正文里说清楚，别留在表里。`
+        : '') +
+      `合并完 drop_block 掉这块，或者干脆别加它。这一下没写进去。`,
     '⚠ 术语表该并进原文',
+  )
+}
+
+// 「这块不是新信息」的打回：说清它想写的东西已经在哪、该用哪个动作补进去。
+// 错误信息本身是第二段 prompt —— 只说「不行」它就换个姿势再犯一次
+const addsBounce = (plan, v) => {
+  if (v.kind === 'empty')
+    return (
+      `add_block 要带 adds：一句话说明这块让读者多知道了什么**新**事。\n` +
+      `如果这句话想不出来（只是把已经提过的东西的全称 / 别名 / 中文叫法 / 符号读法补出来），那它不该是新块 —— ` +
+      `用 patch_block 在第一次提到它的那一块里补一个括号。这一下没加进去。`
+    )
+  // 该并进哪一块：不靠「新块是不是术语表」猜，直接找原文里已经在提这几个词的那一块 ——
+  // 模型写一段散文来解释「ATE 的英文全称是…」时，新块本身不成表，但 ATE 早就在 e2 里了
+  const words = arr(v.dup).slice(0, 4)
+  const tgt = arr(plan).find(
+    (e) => e.block && words.some((x) => hasTerm(looseOf(e.block), x)),
+  )
+  const dup = words.join('、')
+  const why =
+    v.kind === 'dup'
+      ? `这块要列的 ${dup} 这篇已经讲过了`
+      : `adds 说的是「${v.word}」—— 那是把已经有的 ${dup} 说全，不是新信息`
+  const how = tgt
+    ? `该就地补进 ${tgt.id}（那里已经提到 ${words.filter((x) => hasTerm(looseOf(tgt.block), x)).join('、')}）：\n` +
+      `  patch_block { id: "${tgt.id}", old: "照抄那块里 ${words[0]} 附近的半句", new: "同样半句 + （英文全名，中文叫法）" }`
+    : `该补在第一次提到它的那一块里：先 patch_block 改那一块，别新开一块。`
+  return (
+    `这块先别加：${why}。\n${how}\n` +
+    `要是这块真含新信息（读者能多知道一件新事），把 adds 改成那件事再调一次；只是补全称，就别加这块。这一下没加进去。`
   )
 }
 
@@ -653,8 +693,10 @@ function runReviseTool(ctx, name, raw) {
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没加进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
+    const verdict = addsVerdict(plan, args.adds, got.block)
+    if (verdict) return reply(addsBounce(plan, verdict), '⚠ 这块不是新信息')
     const glBad = glossaryReject(plan, got.block, '')
-    if (glBad) return glBad
+    if (glBad) return reply(glBad)
     const e = {
       id: `pending-${++ctx.seq}`,
       section: got.section,
@@ -747,10 +789,12 @@ const seenIn = (f, list, whole) =>
   !!f && (pairScore(f, whole) >= 0.75 || list.some((x) => x && pairScore(f, x) >= 0.6))
 
 // 两块重合多少条、各自独有的是哪几条。
-// 判据是「较短那块的条目有多少在对方里已经说过」。单向覆盖率会漏掉
-// 「原文 4 条 / 术语表 7 条 / 重合 3 条」这种并了一半的局面：3/4 过线、3/7 不过线，
-// 于是方向跟着比率走偏，给出的建议正好是反的（让模型去改已经不重复的那一块）。
-const pairOverlap = (x, y) => {
+// 判据是「哪一侧被对方盖住的比例高」。三个量分开算，缺一个就出错：
+// - 双向 min 会被对方独有的条目压扁：5 条定义列表 ⊂ 7 条术语表，实际 80% 重复，
+//   min(4,1)=1 直接判成不重复（这就是「核心结论 + 定义列表 + 术语表」三份并存的原因）
+// - 单向看覆盖率会漏掉「原文 4 条 / 术语表 7 条 / 重合 3 条」这种并了一半的局面，
+//   方向跟着比率走偏，建议正好是反的（让模型去改已经不重复的那一块）
+const unitOverlap = (x, y) => {
   const ux = unitsOf(x)
   const uy = unitsOf(y)
   if (!ux.length || !uy.length) return null
@@ -764,7 +808,9 @@ const pairOverlap = (x, y) => {
   const onlyY = []
   const hitY = []
   uy.forEach((t, i) => (seenIn(fy[i], fx, wx) ? hitY : onlyY).push(t))
-  const shared = Math.min(hitX.length, hitY.length)
+  const shared = Math.max(hitX.length, hitY.length)
+  // 覆盖率高的一侧才是「被对方讲过」的那一块，它的重合条数就是该报的件数
+  const cover = Math.max(hitX.length / ux.length, hitY.length / uy.length)
   const small = Math.min(ux.length, uy.length)
   // 只有一条重合时只认「整块被另一块盖住」（几条并成一段），而且得够长，
   // 免得一个短句恰好出现在别的块里就判成重复。
@@ -773,9 +819,41 @@ const pairOverlap = (x, y) => {
   if (shared === 1) {
     const one = small === 1 ? (ux.length === 1 ? ux[0] : uy[0]) : ''
     if (!one || one.length < 12) return null
-  } else if (shared < 2 || shared / small < 0.6) return null
-  return { onlyX, onlyY, hitX, hitY, shared, totalX: ux.length, totalY: uy.length }
+  } else if (shared < 2 || cover < 0.6) return null
+  return { onlyX, onlyY, hitX, hitY, shared, cover, totalX: ux.length, totalY: uy.length }
 }
+
+// 两张「术语 → 名字」的表行文完全不同，讲的还是同一批术语 —— 这就是同一件事写了两遍。
+// 字面判据在这里必然失灵：一条 90 字带公式的定义和一条 25 字的术语行，dice 只有 0.25，
+// 人一眼就知道重复、程序判成不相关。所以术语表之间直接比术语名，不走相似度。
+// onlyX/onlyY 换成「对方没提过的术语名」，模型据此决定把哪几条并过去
+const termOverlap = (x, y) => {
+  const gx = glossaryOf(x)
+  const gy = glossaryOf(y)
+  if (gx.length < 2 || gy.length < 2) return null
+  const lx = looseOf(x)
+  const ly = looseOf(y)
+  const hitX = gx.filter((k) => hasTerm(ly, k))
+  const hitY = gy.filter((k) => hasTerm(lx, k))
+  const shared = Math.max(hitX.length, hitY.length)
+  const cover = Math.max(hitX.length / gx.length, hitY.length / gy.length)
+  if (shared < 2 || cover < 0.6) return null
+  return {
+    onlyX: gx.filter((k) => !hitX.includes(k)),
+    onlyY: gy.filter((k) => !hitY.includes(k)),
+    hitX,
+    hitY,
+    shared,
+    cover,
+    totalX: gx.length,
+    totalY: gy.length,
+    // 术语层面看不出谁的正文更全（一边只是「术语：全名」，一边是「术语（全名）= 公式 + 用法」），
+    // 按整块字数留多的那块：正文全的那块当保留方，另一块的独有术语并进去
+    preferFirst: blockText(x).length >= blockText(y).length,
+  }
+}
+
+const pairOverlap = (x, y) => termOverlap(x, y) || unitOverlap(x, y)
 
 // 全篇找「两块在讲同一批条目」。留哪一块：这轮**最后写**的那块优先（内容刚并进去了），
 // 都不是就留独有内容多的那块；另一块是「该被并掉 / 该削掉重复」的一侧
@@ -787,7 +865,7 @@ const planDupes = (plan, wrote = new Set()) => {
     for (let j = i + 1; j < live.length; j++) {
       const o = pairOverlap(live[i].block, live[j].block)
       if (!o) continue
-      let keepFirst = o.onlyX.length > o.onlyY.length
+      let keepFirst = o.preferFirst != null ? o.preferFirst : o.onlyX.length > o.onlyY.length
       if (last === live[i].id) keepFirst = true
       else if (last === live[j].id) keepFirst = false
       out.push({
@@ -846,9 +924,13 @@ const halfMergeText = (ds) =>
 /* ---------- 术语表：该并进原文那一块，不该单开一块 ---------- */
 
 // 一条只是「术语 → 英文全名」的条目：`**ATE**：average treatment effect，平均处理效应。`
-// 等式条目（`ATE = E[Y(1)−Y(0)]`）不算 —— 那是断言，右面是大写公式不是小写英文名
+// 等式条目（`ATE = E[Y(1)−Y(0)]`）原本不算 —— 右面是大写公式不是小写英文名。
+// 但模型「补全称」时写的正是 `**ATE**（average treatment effect，平均处理效应）= E[...]`，
+// 术语后面先跟括号、全名之后才是等号；只认冒号形态会把这类整块判成普通列表
 const TERM_LINE =
-  /^(?:\*\*|__)?(?:([A-Z][A-Z0-9]{1,6})|([\u4e00-\u9fa5]{2,6}))(?:\*\*|__)?\s*[：:=]\s*(?:\*\*|__)?[a-zA-Z][a-z]/
+  /^(?:\*\*|__)?(?:([A-Z][A-Z0-9]{1,6})|([\u4e00-\u9fa5]{2,5}))(?:\*\*|__)?\s*[：:=]\s*(?:\*\*|__)?[a-zA-Z]/
+const TERM_PAREN =
+  /^(?:\*\*|__)?([A-Z][A-Z0-9]{1,6})(?:\*\*|__)?\s*[（(][a-zA-Z][^）)]{2,60}[）)]\s*[=＝]/
 
 // 只去掉「列表符号 + 空格」：`**ATE**：…` 开头那个 `*` 是加粗不是列表符号，
 // 一起吃掉会让 TERM_LINE 的 `(?:\*\*|__)?` 前缀永远对不上
@@ -866,14 +948,31 @@ const linesOf = (b) => {
     .filter(Boolean)
 }
 
+// 加粗打头的术语条目（`**CATE**：conditional average treatment effect，…业务里也叫…`）
+// 后面常跟一句别名解释，长度天然超 80
+const BOLD_HEAD = /^(?:\*\*|__)[^*_]{1,24}(?:\*\*|__)\s*[：:=]/
+
+// 这一行是术语条目就返回术语名，否则返回空串。
+// 括号形态先试：它自带「大写缩写 + 括号全名 + 等号」三重约束，本身就不会误判，
+// 不必再叠长度上限（`**ATE**（average treatment effect，平均处理效应）= E[...]，……`
+// 这一整行 90 多字，按长度卡掉的就是它）
+const termOf = (l) => {
+  const p = l.match(TERM_PAREN)
+  if (p) return p[1]
+  const m = l.match(TERM_LINE)
+  if (!m) return ''
+  // 裸正文行超过 80 字就是一段话，不是一条术语 —— 除非它本身以加粗术语打头
+  if (l.length > 80 && !BOLD_HEAD.test(l)) return ''
+  return m[1] || m[2]
+}
+
 // 整块是不是一张「术语 → 名字」的表：至少 2 条命中，且过半数条目都只是这种条目
 export function glossaryOf(block) {
   const lines = linesOf(block)
   const terms = []
   for (const l of lines) {
-    if (l.length > 80) continue
-    const m = l.match(TERM_LINE)
-    if (m) terms.push(m[1] || m[2])
+    const t = termOf(l)
+    if (t) terms.push(t)
   }
   if (terms.length < 2 || terms.length * 2 < lines.length) return []
   return terms
@@ -910,14 +1009,86 @@ export function glossaryTargets(plan, block, exceptId = '') {
   if (!terms.length) return { terms, hits: [] }
   const hits = []
   for (const e of arr(plan)) {
-    if (e.op === 'add' || !e.block) continue
-    if (exceptId && e.id === exceptId) continue
+    // 这轮刚 add 的块也要比：它已经在这份 plan 里了，写进去之后就是同一篇的一部分，
+    // 跟它重复照样是重复。跳过 add 会让「一轮里先加定义列表、再加术语表」完全免检
+    if (!e.block || e.id === exceptId) continue
     const t = looseOf(e.block)
     if (!t) continue
     const got = terms.filter((x) => hasTerm(t, x))
     if (got.length) hits.push({ id: e.id, terms: got })
   }
   return { terms, hits }
+}
+
+/* ---------- 台账：这篇已经讲过什么 ---------- */
+
+// 一块的首句，够判断「它讲的是哪件事」，又不至于把台账撑成第二份全文
+const gistOf = (b) => {
+  const t = blockText(b).replace(/\*\*|__/g, '').replace(/\s+/g, ' ').trim()
+  if (!t) return ''
+  const cut = t.match(/^.{4,40}?[。；！？;!?]/)
+  if (cut) return cut[0]
+  return t.length > 40 ? `${t.slice(0, 40)}…` : t
+}
+
+// 「这篇讲过哪些术语」：术语表条目的术语名，加上正文里加粗过的缩写 / 短词。
+// 只认术语表会把「ATE 在正文里早就出现过、从没单独立表」漏掉，而那正是要防的情形
+function ledgerTerms(plan) {
+  const set = new Set()
+  for (const e of arr(plan)) {
+    if (!e.block) continue
+    for (const t of glossaryOf(e.block)) set.add(t)
+    for (const m of blockText(e.block).matchAll(/\*\*([^*_\n]{2,24})\*\*/g)) {
+      const w = m[1].trim()
+      if (/^[A-Za-z][A-Za-z0-9]{1,9}$/.test(w) || /^[\u4e00-\u9fa5]{2,6}$/.test(w)) set.add(w)
+    }
+  }
+  return [...set]
+}
+
+// 模型每一步只看得到「工具结果」这一条消息，看不到全篇。所以每条工具结果后面都挂这份台账：
+// 它写第三块时，前两块讲过什么得摆在眼前 —— 不能指望它自己拿几千 token 的 JSON 去推理。
+// 这也是判据只当兜底的原因：让它在写之前就看见，比写完再抓一遍可靠一个量级
+function ledger(plan) {
+  const live = arr(plan).filter((e) => e.block && e.block.type !== 'heading')
+  const terms = ledgerTerms(plan)
+  const shown = terms.slice(0, 20)
+  return [
+    `【这篇已经讲过什么】（程序算的台账；列在这里的都是已经有的，别再讲一遍）`,
+    `术语：${shown.length ? shown.join('、') + (terms.length > 20 ? ' 等' : '') : '还没有成型术语'}`,
+    ...live.slice(0, 24).map((e) => `- ${e.id} [${secTitle(e.section)}] ${gistOf(e.block)}`),
+  ].join('\n')
+}
+
+// 「补全称 / 别名 / 读法 / 换个说法重列」这类申报，本身就是在说「这块不是新信息」。
+// 按 revise.md 的判据这就是 patch_block 的活，不是 add_block —— 在它还没写进去时点出来
+const FILL_IN =
+  /(全称|全名|英文名|英文缩写|别名|又叫|也叫|中文叫法|读法|翻译|缩写含义|换个说法|重述|再讲一遍|重列|再说一遍)/
+
+// add_block 的 adds 得回答「这块让读者多知道了什么新事」。这一句的价值不在核对，
+// 在于模型必须先把答案写出来 —— 写不出「新在哪」的时候，它自己就会改成 patch_block。
+//
+// 判重不拿 adds 的字面去比，拿**这块自己要写的东西**去比：它列出来的术语，这篇是不是已经有了。
+// 只在新块讲的确实是新东西时放行 —— 第一次给这篇引入 ATE 三兄弟的表该放行，
+// 已经在正文里说过的 ATE 三兄弟再列一遍不该放行，区别就在这
+const addsVerdict = (plan, adds, block) => {
+  const t = str(adds).replace(/\s+/g, ' ').trim()
+  if (!t) return { kind: 'empty' }
+  const own = ledgerTerms([{ block: block || {} }])
+  const said = new Set(ledgerTerms(plan))
+  const dup = own.filter((x) => said.has(x))
+  if (own.length >= 2 && dup.length >= 2) return { kind: 'dup', dup }
+  // `adds` 自己承认是「补全称 / 别名 / 读法」，而点名的又都是这篇已经有的词 —— 那就是它自己说清了
+  // 这不是新信息。不认字面认它点名的东西，这样「补 ATT 和 ATE 的区别」这类真解释不会被误拦
+  const fill = t.match(FILL_IN)
+  if (fill) {
+    const named = [...said].filter(
+      (x) => (/^[A-Za-z]/.test(x) ? x.length >= 2 : x.length >= 3) && hasTerm(t, x),
+    )
+    const hit = [...new Set([...dup, ...named])]
+    if (hit.length) return { kind: 'fill', word: fill[1], dup: hit }
+  }
+  return null
 }
 
 export function coversAsMerged(oldBlock, newBlocks) {
@@ -1092,7 +1263,10 @@ ${JSON.stringify(cur)}
       }
       const out = runReviseTool(ctx, c.function.name, args)
       if (onStep && out.summary) onStep(out.summary)
-      thread.push({ role: 'tool', tool_call_id: c.id, content: out.content })
+      // 每条工具结果后面都挂上台账：这是它在多轮里唯一能「回头看全篇」的地方。
+      // 交差之后不用挂 —— 那一轮已经结束了
+      const body = ctx.done ? out.content : `${out.content}\n\n${ledger(ctx.plan)}`
+      thread.push({ role: 'tool', tool_call_id: c.id, content: body })
     }
   }
 

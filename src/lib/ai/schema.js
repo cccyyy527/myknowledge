@@ -230,6 +230,13 @@ export const BLOCK_ARG = {
 
 export const AFTER_ARG = { type: 'string', description: '插到哪一块后面（块 id）；省略就排在该小节末尾' }
 export const OUTSIDE_ARG = { type: 'boolean', description: '这块用了笔记之外的知识才填 true' }
+// 新加的块必须先回答「新在哪」。模型填不出这句话的时候，通常就是它正打算
+// 把上文已经说过的东西换种写法再写一遍 —— 这一格的作用是让它自己先撞上这个问题
+export const ADDS_ARG = {
+  type: 'string',
+  description:
+    '这块让读者多知道了什么**新**事？一句话。如果只是把上文某个东西的英文全称 / 别名 / 中文叫法 / 符号读法补出来，那不算新事 —— 别用 add_block，用 patch_block 并进第一次提到它的那一块。',
+}
 
 /* ---------- 把块按段落拼成一条完整的 blocks 序列（含 heading），用于新建笔记 ---------- */
 export function assembleBlocks(blocks) {

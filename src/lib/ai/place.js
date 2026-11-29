@@ -5,7 +5,7 @@
 import { liveNoteById } from '../store.js'
 import { searchNotes, noteText, blockText as flatBlock, noteBrief } from '../retrieve.js'
 import { chat, pickJson } from './client.js'
-import { arr, str, secTitle, SECTIONS } from './schema.js'
+import { arr, str, secTitle, SECTIONS, qaHalf } from './schema.js'
 import { dupCandidates, pairScore, flatOf } from './block-edit.js'
 
 const MAX_CANDS = 3
@@ -193,6 +193,24 @@ export function writeChecks(blocks, { note = null, soft = [] } = {}) {
     out.push({
       level: 'warn',
       text: `有 ${wrong.length} 块的段落和类型对不上（${[...new Set(wrong.map((b) => secTitle(b.section)))].join('、')}）——落库后这些段会混进不属于它的块。`,
+    })
+
+  // 反方向也得说一句：问答卡 / 坑卡只有唯一归属段，落进 core 就是「核心结论」里冒出一张问答卡
+  const misfit = list.filter((b) => {
+    const sec = b.section || 'core'
+    return (b.type === 'qa' && sec !== 'qa') || (b.type === 'pitfall' && sec !== 'pitfall')
+  })
+  if (misfit.length)
+    out.push({
+      level: 'warn',
+      text: `有 ${misfit.length} 张问答卡 / 坑卡落在「${[...new Set(misfit.map((b) => secTitle(b.section)))].join('、')}」——问答卡归「高频问法」、坑卡归「我踩过的坑」，写在别段会把那段搅乱。`,
+    })
+
+  const half = list.filter(qaHalf)
+  if (half.length)
+    out.push({
+      level: 'warn',
+      text: `有 ${half.length} 张问答卡只写了问题、没有答法，点开是一张空卡：补上答法，或者改成占位块等以后再填。`,
     })
 
   const long = list.filter((b) => {

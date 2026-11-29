@@ -3,7 +3,15 @@
 import { liveNoteById } from '../store.js'
 import { searchNotes, noteText, noteIsEmpty, noteBrief } from '../retrieve.js'
 import { loadAI, isAiReady, thinkOn, chatStreamTools } from './client.js'
-import { SECTIONS, str, normalizeBlocks, stripMark, sectionDumpIssue } from './schema.js'
+import {
+  SECTIONS,
+  str,
+  normalizeBlocks,
+  stripMark,
+  sectionDumpIssue,
+  homeSection,
+  qaHalf,
+} from './schema.js'
 import { planEdits, dupBlocks, dupIssue } from './block-edit.js'
 import { reviewWrite, sameIssue, writeChecks } from './place.js'
 import { topicCatalog, topicExists, fallbackTopicId } from './topics.js'
@@ -315,6 +323,15 @@ async function runTool(ctx, call) {
           summary: '🗂 提案无效（块 id 对不上）',
         }
       }
+      // 改块那一路也可能把一张 qa 卡改得只剩问题：同样打回一次
+      const halfEdit = plan.changed.map((x) => x.after).filter((b) => b && qaHalf(b))
+      if (halfEdit.length && !bouncedOut(ctx, `${bounceKey(args)}-qa`)) {
+        bumpBounce(ctx, `${bounceKey(args)}-qa`)
+        return {
+          content: `改完之后有 ${halfEdit.length} 张问答卡只剩问题、没有答法（比如「${str(halfEdit[0].question).slice(0, 24)}」）。用户点开是一张空卡。给 qa 卡补上 answer 再提交；只想留个问题占位就改用 todo 块。`,
+          summary: `🗂 打回：${halfEdit.length} 张问答卡没答法`,
+        }
+      }
       const ok = putProposal(ctx, {
         target: 'edit',
         noteId: note.id,
@@ -343,11 +360,25 @@ async function runTool(ctx, call) {
     }
     // 段落归位是硬要求：整条答案都标 qa 等于把断言、推导全降级成问答卡，
     // 那篇笔记的「核心结论」会一直是空的
+    // 反过来也一样：问答卡 / 坑卡只有唯一归属段。模型不给 section 时会落进 core，
+    // 「核心结论」里就冒出一张问答卡。这种放错没有第二种解释，程序直接归位，不为它烧一轮
+    for (const b of blocks) b.section = homeSection(b.type, b.section)
     const dump = sectionDumpIssue(blocks)
     if (dump) {
       return {
         content: `${dump}\n重新调用 save_note，块内容可以照搬，只把 section 改对。`,
         summary: '🗂 打回：段落和块类型对不上',
+      }
+    }
+    // 只有问题、没有答法的问答卡落库后是一张点开的空卡，面试前练不了。
+    // 打回一次让它补答法；还不行就照写，面板上的写前检查会把这句摆给用户看
+    const half = blocks.filter(qaHalf)
+    const hkey = `${bounceKey(args)}-qa`
+    if (half.length && !bouncedOut(ctx, hkey)) {
+      bumpBounce(ctx, hkey)
+      return {
+        content: `有 ${half.length} 张问答卡只写了问题、没有答法（比如「${str(half[0].question).slice(0, 24)}」）。用户点开是一张空卡，没法拿来练。给每张 qa 卡补上 answer —— 面试里你会怎么答，两三句就行；只想留个问题占位就改成 todo 块。`,
+        summary: `🗂 打回：${half.length} 张问答卡没答法`,
       }
     }
     const oldNote = liveNoteById(str(args.noteId))

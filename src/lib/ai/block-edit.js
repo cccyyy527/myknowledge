@@ -13,6 +13,8 @@ import {
   SEC_IDS,
   secOk,
   secTitle,
+  homeSection,
+  qaHalf,
   BLOCK_ARG,
   AFTER_ARG,
 } from './schema.js'
@@ -35,7 +37,8 @@ function blockFromPatch(raw, old, isNew) {
     : SECTIONS.some((s) => s.id === old.section)
       ? old.section
       : 'core'
-  const [nb] = normalizeBlocks([{ ...raw, type, section }])
+  // 新插入的块按类型归位，别让问答卡落到 core；改已有块则尊重它现在所在那段
+  const [nb] = normalizeBlocks([{ ...raw, type, section: isNew ? homeSection(type, section) : section }])
   return nb ? { ...nb, id } : null
 }
 
@@ -446,12 +449,16 @@ const opsOf = (entries, note, rootId) => {
 }
 
 // 工具给的块内容过一遍 normalizeBlocks：未知类型 / 空内容会被洗干净或直接丢掉
-const cleanBlock = (raw, section) => {
-  const [b] = normalizeBlocks([{ ...(raw || {}), section }])
+// isNew：新加的块按类型归位（问答卡进高频问法、坑卡进坑段）；改已有块则留在原段
+const cleanBlock = (raw, section, isNew = false) => {
+  const sec = isNew ? homeSection(str(raw?.type), section) : section
+  const [b] = normalizeBlocks([{ ...(raw || {}), section: sec }])
   if (!b) return null
-  const { id: _id, section: sec, ...rest } = b
-  return { section: sec, block: rest }
+  const { id: _id, section: s, ...rest } = b
+  return { section: s, block: rest }
 }
+
+const QA_HALF = '问答卡只有问题、没有答法，用户点开是一张空卡。补上 answer（面试里该怎么答、踩过什么）再调一次；只想占个位就改用 todo 块。'
 
 const reply = (content, summary = '') => ({ content, summary })
 
@@ -545,6 +552,7 @@ function runBlockTool(ctx, name, raw) {
     const got = cleanBlock(args.block, sec || e.section)
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没写进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
+    if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
     e.block = got.block
     const moved = !!sec && sec !== e.section
     if (moved) {
@@ -578,9 +586,10 @@ function runBlockTool(ctx, name, raw) {
       )
     const host = anchor >= 0 ? plan[anchor] : null
     const sec = secOk(args.section) || host?.section || SECTIONS[0].id
-    const got = cleanBlock(args.block, sec)
+    const got = cleanBlock(args.block, sec, true)
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没加进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
+    if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
     const e = { id: bid(), section: got.section, title: secTitle(got.section), block: got.block }
     // 位置要跟着 section 走：说加到「高频问法」，就不能插在核心结论那块后面
     let at2 = anchor + 1

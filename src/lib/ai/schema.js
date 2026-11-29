@@ -38,9 +38,10 @@ export const SECTION_SPEC = `
 每个块必须带 section 字段，取值：
 - core     核心结论：只放**断言**（一句能被追问「凭什么」的话，带关键数字）；名词解释用 definition 放这里
 - detail   推导 / 细节：支撑上面那句断言的东西（公式、前提、无偏性、与替代方案对比）
-- qa       高频问法：面试官真会这么问的原话 + 答法
-- pitfall  我踩过的坑：真答错过、做错过的事 + 怎么改
+- qa       高频问法：面试官真会这么问的原话 + 答法。**qa 卡只能放这一段**，少写 answer 就是一张点开空白的卡
+- pitfall  我踩过的坑：真答错过、做错过的事 + 怎么改。**pitfall 卡只能放这一段**
 - todo     还没查清的先占位`
+
 
 /* ---------- 把模型返回的块洗干净 ---------- */
 
@@ -185,6 +186,18 @@ export const stripSection = (b) => {
 export const SEC_IDS = SECTIONS.map((s) => s.id)
 export const secTitle = (id) => (SECTIONS.find((s) => s.id === id) || SECTIONS[0]).title
 export const secOk = (v) => (SEC_IDS.includes(str(v)) ? str(v) : '')
+
+// 问答卡只属于「高频问法」、坑卡只属于「我踩过的坑」——这两个段窄到没有第二种解释。
+// 新块不填 section 时会默认落进当前那段，于是「核心结论」里冒出一张问答卡。
+// 新块直接按类型归位，不给它放错的机会
+export const homeSection = (type, section) => {
+  const home = type === 'qa' ? 'qa' : type === 'pitfall' ? 'pitfall' : ''
+  if (home) return home
+  return SECTIONS.some((s) => s.id === section) ? section : SECTIONS[0].id
+}
+
+// 只有问题、没有答法的问答卡是半成品：落库后就是一张点开空白的卡
+export const qaHalf = (b) => b?.type === 'qa' && !str(b.answer)
 
 // 与 BLOCK_SPEC 一一对应：这里只列字段名，怎么填靠 system 里那段说明
 export const BLOCK_ARG = {

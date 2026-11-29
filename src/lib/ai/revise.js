@@ -13,6 +13,8 @@ import {
   SEC_IDS,
   secTitle,
   secOk,
+  homeSection,
+  qaHalf,
   BLOCK_ARG,
   AFTER_ARG,
   OUTSIDE_ARG,
@@ -332,12 +334,15 @@ const insertPlanned = (plan, entry, after) => {
 }
 
 // 工具给的块内容过一遍 normalizeBlocks：未知类型 / 空内容会被洗干净或直接丢掉
-const cleanBlock = (raw, section) => {
-  const [b] = normalizeBlocks([{ ...(raw || {}), section }])
+const cleanBlock = (raw, section, isNew = false) => {
+  const sec = isNew ? homeSection(str(raw?.type), section) : section
+  const [b] = normalizeBlocks([{ ...(raw || {}), section: sec }])
   if (!b) return null
-  const { id: _id, section: sec, ...rest } = b
-  return { section: sec, block: rest }
+  const { id: _id, section: sec2, ...rest } = b
+  return { section: sec2, block: rest }
 }
+
+const QA_HALF = '问答卡只有问题、没有答法，用户点开是一张空卡。补上 answer（面试里该怎么答、踩过什么）再调一次；只想占个位就改用 todo 块。'
 
 const reply = (content, summary = '') => ({ content, summary })
 
@@ -376,6 +381,7 @@ function runReviseTool(ctx, name, raw) {
     const got = cleanBlock(args.block, secOk(args.section) || e.section)
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没写进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
+    if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
     // 新建的块本来就还没进笔记，改写它不用记 old
     if (e.op !== 'add') {
       if (!e.old || e.op === 'keep') e.old = { ...e.block }
@@ -393,9 +399,10 @@ function runReviseTool(ctx, name, raw) {
   if (name === 'add_block') {
     const section = secOk(args.section)
     if (!section) return reply(`section 只能是 ${SEC_IDS.join(' / ')}，这一下没生效。`, '⚠ 小节名不对')
-    const got = cleanBlock(args.block, section)
+    const got = cleanBlock(args.block, section, true)
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没加进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
+    if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
     const e = {
       id: `pending-${++ctx.seq}`,
       section: got.section,

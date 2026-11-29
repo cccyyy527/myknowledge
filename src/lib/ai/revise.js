@@ -139,11 +139,28 @@ export function diagnose(note) {
       )
   }
 
-  const long = rows.filter((r) => {
-    const t = str(r.block.text || r.block.answer)
-    return t.length > 320 && !t.includes('\n')
-  })
-  if (long.length) flags.push(`${long.length} 块超过 320 字还是一次写到尾 —— 该拆成几块`)
+  // 一堵墙：几件事挤在同一段里。判据是「几句话」不是「多少字」——中文一句 40 字上下，
+  // 四句就是四件可以分开的事；按字数卡（原来 320 字）会把「254 字 5 句」放过去。
+  // 也不再看有没有 \n：换行只让版面断行，几件事还是挤在同一块里
+  const walls = rows
+    .map((r) => {
+      const t = str(r.block.text || r.block.answer)
+      return {
+        id: r.block.id,
+        sec: r.section,
+        type: r.block.type,
+        n: (t.match(/[。；！？]/g) || []).length,
+        len: t.length,
+        head: t.replace(/\s+/g, ' ').slice(0, 14),
+      }
+    })
+    .filter((w) => w.len >= 120 && (w.n >= 4 || w.len > 320))
+  for (const w of walls.slice(0, 3))
+    flags.push(
+      `${w.id}（${secTitle(w.sec)}·${TYPE_NAME[w.type] || w.type}）一段里 ${w.n ? `${w.n} 句、` : ''}${w.len} 字，开头是「${w.head}」—— 一堵墙。` +
+        `一句断言留在这儿，其余拆出去（拆开后每块单独拿出来都成立才拆，一句断言加一句理由不算两件事）；并列的几条改成一块 bulletList，一条一句`,
+    )
+  if (walls.length > 3) flags.push(`另有 ${walls.length - 3} 块也是一段塞了好几件事 —— 同样处理`)
 
   for (const s of sections) {
     if (!s.count) continue
@@ -752,7 +769,7 @@ function runReviseTool(ctx, name, raw) {
     if (args.outside === true) e.outside = true
     const again = touch(e.id)
     return reply(
-      `已改写 ${e.id}。${again}${dupWarn(plan, ctx.wrote, e.id)}现在这一带：\n${nearby(plan, e.id)}`,
+      `已改写 ${e.id}。${again}${dupWarn(plan, ctx.wrote, e.id)}${wallWarn(e.block)}现在这一带：\n${nearby(plan, e.id)}`,
       `✏ 改写一块（${TYPE_NAME[got.block.type] || got.block.type}）`,
     )
   }
@@ -833,7 +850,7 @@ function runReviseTool(ctx, name, raw) {
     e.block = ok.block
     const again = touch(e.id)
     return reply(
-      `已改 ${e.id} 的「${hit.label}」${span.loose ? '（原文空白对不上，按宽松匹配折中认了）' : ''}。${again}${dupWarn(plan, ctx.wrote, e.id)}这块现在长这样：\n${blockDump(e.block)}`,
+      `已改 ${e.id} 的「${hit.label}」${span.loose ? '（原文空白对不上，按宽松匹配折中认了）' : ''}。${again}${dupWarn(plan, ctx.wrote, e.id)}${wallWarn(e.block)}这块现在长这样：\n${blockDump(e.block)}`,
       `✎ 补一句（${e.id}）`,
     )
   }
@@ -860,7 +877,7 @@ function runReviseTool(ctx, name, raw) {
     insertPlanned(plan, e, str(args.after).trim())
     touch(e.id)
     return reply(
-      `已在「${secTitle(e.section)}」加了 1 块，临时 id 是 ${e.id}（后面还要动它就用这个 id）。${dupWarn(plan, ctx.wrote, e.id)}现在这一带：\n${nearby(plan, e.id)}`,
+      `已在「${secTitle(e.section)}」加了 1 块，临时 id 是 ${e.id}（后面还要动它就用这个 id）。${dupWarn(plan, ctx.wrote, e.id)}${wallWarn(e.block)}现在这一带：\n${nearby(plan, e.id)}`,
       `➕ 新增一块 → ${secTitle(e.section)}`,
     )
   }
@@ -1066,6 +1083,25 @@ const dupWarn = (plan, wrote, id) => {
   if (!d.dropOnly.length)
     return `⚠ ${other} 已经被这块整个盖住了（${d.shared} 条重合，它没有独有的内容）—— drop_block ${other} merged:true，不然预览里是两遍。\n`
   return `⚠ ${other} 有 ${d.shared} 条跟这块讲的是同一批（${namesOf(d.dropDup)}）。它还剩「${namesOf(d.dropOnly)}」是独有的 —— 把那几条并进这块再 drop_block ${other} merged:true；或者 rewrite_block ${other} 只留这几条。两份都留着，预览里就是两遍。\n`
+}
+
+// 一整段里挤了四五句话：读者扫不进去，模型写完自己也看不出「这块太长」——
+// 它看到的是文字，看不到版面的密度。判据跟 diagnose 里那个「一堵墙」保持一致
+const wallOf = (b) => {
+  const t = str(b?.text || b?.answer)
+  if (!t || t.length < 120) return null
+  const n = (t.match(/[。；！？]/g) || []).length
+  return n >= 4 || t.length > 320 ? { n, len: t.length, head: t.replace(/\s+/g, ' ').slice(0, 14) } : null
+}
+
+const wallWarn = (b) => {
+  const w = wallOf(b)
+  if (!w) return ''
+  return (
+    `⚠ 这块现在 ${w.n ? `${w.n} 句、` : ''}${w.len} 字挤在同一段（开头「${w.head}」）—— 读者一眼扫不到句子。\n` +
+    `  一段只放一件事：一句断言留在这儿，其余拆出去（拆开后每块单独拿出来都成立才拆）；并列的几条（几个定义、几个缩写）改成一块 bulletList，一条一句。\n` +
+    '  `\\n` 是能用的，但换行只让版面断行，不把几件事分开。\n'
+  )
 }
 
 const halfMergeText = (ds) =>

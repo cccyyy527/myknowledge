@@ -258,7 +258,7 @@ function reviseTools(allowSplit) {
       function: {
         name: 'rewrite_block',
         description:
-          '原地改写一块：换说法、换块类型、合并两块（把要并的内容都写进这一块，再去掉多余那块）。',
+          '把一块整个换掉：换块类型、换组织方式、把两三块并成一块。要给**完整的**改后内容。只动一句话、补个全称、改个措辞用 patch_block，别重吐整块。',
         parameters: {
           type: 'object',
           properties: {
@@ -274,9 +274,26 @@ function reviseTools(allowSplit) {
     {
       type: 'function',
       function: {
+        name: 'patch_block',
+        description:
+          '只改这一块里的某一小段：补一个括号里的全称、改个措辞、加半句限定、删半句。old 必须原样复制这块里连续的一截（工具回给你的 `[正文]` / `[第 2 条]` / `[第 1 行·左]` 就是可抄的原文），new 是换成什么，整段删掉就留空串。补全称 / 修措辞 / 加前提一律用它 —— 不要为了一句话重吐整块（重吐容易静默漏抄别的条目），也不要为此单开新块。',
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '块 id，原样引用给出来的那个' },
+            old: { type: 'string', description: '要替换掉的原文，原样抄；带够上下文保证这块里只出现一次' },
+            new: { type: 'string', description: '换成什么；想把这段删掉就留空串' },
+          },
+          required: ['id', 'old', 'new'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
         name: 'add_block',
         description:
-          '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。术语全称 / 别名 / 读法这类补充不算新增 —— 并进第一次提到它的那一块（rewrite_block 在括号里补一句），不要单开术语表。',
+          '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。术语全称 / 别名 / 读法这类补充不算新增 —— 并进第一次提到它的那一块（用 patch_block 在括号里补一句），不要单开术语表。',
         parameters: {
           type: 'object',
           properties: {
@@ -374,20 +391,86 @@ const cleanBlock = (raw, section, isNew = false) => {
 
 const QA_HALF = '问答卡只有问题、没有答法，用户点开是一张空卡。补上 answer（面试里该怎么答、踩过什么）再调一次；只想占个位就改用 todo 块。'
 
+/* ---------- 块内可定位的文本：patch_block 靠它做「原文匹配 → 写回某个字段」 ---------- */
+
+// 顺序按一块读下来的样子排：概念卡先术语、问答先问题、公式先 latex
+const LINE_FIELDS = [
+  ['term', '术语'],
+  ['question', '问题'],
+  ['latex', '公式'],
+  ['text', '正文'],
+  ['answer', '答法'],
+  ['detail', '细节'],
+  ['cause', '原因'],
+  ['avoid', '避免'],
+]
+
+// 一块 → 若干「能单独改写的一段」，每段带一条写回路径（text / items[2] / rows[1].a）
+export const blockLines = (b) => {
+  const out = []
+  for (const [k, label] of LINE_FIELDS)
+    if (str(b?.[k])) out.push({ path: [k], label, text: str(b[k]) })
+  arr(b?.items).forEach((x, i) => {
+    if (str(x)) out.push({ path: ['items', i], label: `第 ${i + 1} 条`, text: str(x) })
+  })
+  arr(b?.rows).forEach((r, i) => {
+    for (const [k, side] of [
+      ['k', '左'],
+      ['a', '中'],
+      ['b', '右'],
+    ])
+      if (str(r?.[k])) out.push({ path: ['rows', i, k], label: `第 ${i + 1} 行·${side}`, text: str(r[k]) })
+  })
+  return out
+}
+
+// 这就是「带行号的文件内容」的对应物：模型照着它原样抄 old
+export const blockDump = (b) => {
+  const ls = blockLines(b)
+  if (!ls.length) return '（这块是空的）'
+  return [`type: ${str(b?.type) || '?'}`, ...ls.map((l) => `[${l.label}] ${l.text}`)].join('\n')
+}
+
+// 精确匹配优先。抄错空白是模型最常见的失败：多打一个空格、少打一个换行都会对不上，
+// 所以退一步做「抹掉空白再比」—— 两个方向一次容掉。只在恰好一处命中时才认，
+// 对不上就报错回原文，绝不猜着改
+const findSpan = (text, old) => {
+  const at = text.indexOf(old)
+  if (at >= 0) return { at, len: old.length, loose: false }
+  const key = old.replace(/\s+/g, '')
+  if (key.length < 4) return null
+  let flat = ''
+  const at2 = []
+  for (let i = 0; i < text.length; i++) {
+    if (/\s/.test(text[i])) continue
+    flat += text[i]
+    at2.push(i)
+  }
+  const hits = []
+  for (let i = flat.indexOf(key); i >= 0; i = flat.indexOf(key, i + 1)) hits.push(i)
+  if (hits.length > 1) return { ambiguous: true }
+  if (!hits.length) return null
+  const start = at2[hits[0]]
+  const end = at2[hits[0] + key.length - 1] + 1
+  return { at: start, len: end - start, loose: true }
+}
+
 // 工具改完只回一句「已改写 e1」，模型就看不到它现在接不接得上下文 ——
-// 规则里那句「每步之间看一眼新状态」得真给它看：目标块前后各带一块
+// 规则里那句「每步之间看一眼新状态」得真给它看：目标块给全文（old 要照着抄），
+// 前后各带一块的摘要（判断接不接得上）
 const nearby = (plan, id, span = 1) => {
   const i = plan.findIndex((x) => x.id === id)
   if (i < 0) return ''
   return plan
     .slice(Math.max(0, i - span), i + span + 1)
     .map((x) => {
+      if (x.id === id) return `▶ ${x.id}[${secTitle(x.section)}]\n${blockDump(x.block)}`
       const t = blockText(x.block)
         .replace(/\*\*|__/g, '')
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 60)
-      return `${x.id === id ? '▶' : '·'} ${x.id}[${secTitle(x.section)}] ${t}`
+      return `· ${x.id}[${secTitle(x.section)}] ${t}`
     })
     .join('\n')
 }
@@ -405,7 +488,7 @@ const glossaryReject = (plan, block, exceptId = '') => {
   const shown = gl.terms.slice(0, 4).join(' / ') + (gl.terms.length > 4 ? ' 等' : '')
   return reply(
     `这块是一张术语表（${shown}），它讲的是这篇里已经有的东西：${seenTerms.slice(0, 4).join('、')} 分别在 ${names} 里出现过。` +
-      `全称不该单开一张表 —— 用 rewrite_block 把「${first.terms[0]}（英文全名，中文叫法）」直接补进 ${first.id} 原来那句话的括号里，其余几条同样并在第一次提到它的那一块。` +
+      `全称不该单开一张表 —— 用 patch_block 在 ${first.id} 里补：old 照抄「${first.terms[0]}」附近那半句，new 在它后面加上「（英文全名，中文叫法）」；其余几条同样并在第一次提到它的那一块。` +
       `这一下没写进去。`,
     '⚠ 术语表该并进原文',
   )
@@ -464,7 +547,7 @@ function runReviseTool(ctx, name, raw) {
     // 原块本来就是术语表 → 那是在整理它自己，不拦；
     // 原块是正文 → 把它改写成术语表会丢内容，连它自己那句一起算，提示并回原文
     if (glossaryOf(e.old || e.block).length < 2) {
-      const glBad = glossaryReject(plan, got.block)
+      const glBad = glossaryReject(plan, got.block, e.id)
       if (glBad) return glBad
     }
     // 新建的块本来就还没进笔记，改写它不用记 old
@@ -482,6 +565,87 @@ function runReviseTool(ctx, name, raw) {
     )
   }
 
+  if (name === 'patch_block') {
+    if (at < 0) return noSuch()
+    const e = plan[at]
+    const old = str(args.old)
+    const nw = str(args.new)
+    if (!old)
+      return reply(
+        `没给 old —— 要说清替换掉哪一小段。${e.id} 现在长这样，照抄里面的一截再调：\n${blockDump(e.block)}`,
+        '⚠ 缺 old',
+      )
+
+    // 只在字段内部找：跨字段的「匹配」写不回去，也不该写回去
+    const lines = blockLines(e.block)
+    const counted = lines.map((l) => ({ ...l, n: l.text.split(old).length - 1 }))
+    const total = counted.reduce((s, l) => s + l.n, 0)
+    if (total > 1) {
+      const where = counted
+        .filter((l) => l.n)
+        .map((l) => `${l.label}×${l.n}`)
+        .join('、')
+      return reply(
+        `「${old}」在这块里出现了 ${total} 次（${where}），改哪处不明确。前后多带一段让它只出现一次：\n${blockDump(e.block)}`,
+        '⚠ 匹配不唯一',
+      )
+    }
+    let hit = total === 1 ? counted.find((l) => l.n) : null
+    let span = hit ? { at: hit.text.indexOf(old), len: old.length, loose: false } : null
+    // 一处都没精确命中：再按空白宽松找一遍，整个块里也只许一处
+    for (const l of hit ? [] : lines) {
+      const s = findSpan(l.text, old)
+      if (!s) continue
+      if (s.ambiguous || hit) {
+        const where = hit ? `${hit.label}、${l.label}` : `${l.label}里有两处`
+        return reply(
+          `「${old}」对得上不止一处（${where}），改哪处不明确。前后多带一段再调：\n${blockDump(e.block)}`,
+          '⚠ 匹配不唯一',
+        )
+      }
+      hit = l
+      span = s
+    }
+    if (!hit || !span)
+      return reply(
+        `「${old}」在 ${e.id} 里找不到 —— 一个字都不能差（全角半角、空格、标点都要对上），也别跨字段抄。它现在长这样：\n${blockDump(e.block)}`,
+        '⚠ 对不上原文',
+      )
+
+    const next = JSON.parse(JSON.stringify(e.block))
+    let o = next
+    for (let i = 0; i < hit.path.length - 1; i++) o = o[hit.path[i]]
+    const key = hit.path[hit.path.length - 1]
+    o[key] = hit.text.slice(0, span.at) + nw + hit.text.slice(span.at + span.len)
+
+    // 局部手术也要复检：可能把一块改空、或把问答卡的答法掏掉
+    const ok = cleanBlock(next, e.section)
+    if (!ok)
+      return reply(
+        `改完这块就不成块了（关键字段被改空），已回滚，${e.id} 还是原样：\n${blockDump(e.block)}`,
+        '⚠ 改完变空，已回滚',
+      )
+    if (qaHalf(ok.block)) return reply(`${QA_HALF}这一下会把答法掏空，已回滚。`, '⚠ 问答卡会被改空')
+
+    // 改一小段也能把一块改成「术语表」：原块本来不是表才查，查到了就退回
+    if (glossaryOf(e.old || e.block).length < 2) {
+      const glBad = glossaryReject(plan, ok.block, e.id)
+      if (glBad) return glBad
+    }
+
+    // 落库走的还是 replace 那条老路：patch 只是更细的输入方式，ops 结构一点没变
+    if (e.op !== 'add') {
+      if (!e.old || e.op === 'keep') e.old = { ...e.block }
+      e.op = 'replace'
+    }
+    e.block = ok.block
+    ctx.wrote?.add(e.id)
+    return reply(
+      `已改 ${e.id} 的「${hit.label}」${span.loose ? '（原文空白对不上，按宽松匹配折中认了）' : ''}。${dupWarn(plan, ctx.wrote, e.id)}这块现在长这样：\n${blockDump(e.block)}`,
+      `✎ 补一句（${e.id}）`,
+    )
+  }
+
   if (name === 'add_block') {
     const section = secOk(args.section)
     if (!section) return reply(`section 只能是 ${SEC_IDS.join(' / ')}，这一下没生效。`, '⚠ 小节名不对')
@@ -489,7 +653,7 @@ function runReviseTool(ctx, name, raw) {
     if (!got)
       return reply('这块内容是空的、或者块类型不认识，没加进去。按块类型规范给全字段再调一次。', '⚠ 块不完整')
     if (qaHalf(got.block)) return reply(QA_HALF, '⚠ 问答卡没答法')
-    const glBad = glossaryReject(plan, got.block)
+    const glBad = glossaryReject(plan, got.block, '')
     if (glBad) return glBad
     const e = {
       id: `pending-${++ctx.seq}`,
@@ -603,10 +767,12 @@ const pairOverlap = (x, y) => {
   const shared = Math.min(hitX.length, hitY.length)
   const small = Math.min(ux.length, uy.length)
   // 只有一条重合时只认「整块被另一块盖住」（几条并成一段），而且得够长，
-  // 免得一个短句恰好出现在别的块里就判成重复
+  // 免得一个短句恰好出现在别的块里就判成重复。
+  // 门槛原本是 20，实测把一个 16～19 字的整块（单条列表并进坑卡）全都漏掉：
+  // 条目本身已经过了 unitsOf 的 8 字下限，再叠一道 20 字只会漏判，压到 12
   if (shared === 1) {
     const one = small === 1 ? (ux.length === 1 ? ux[0] : uy[0]) : ''
-    if (!one || one.length < 20) return null
+    if (!one || one.length < 12) return null
   } else if (shared < 2 || shared / small < 0.6) return null
   return { onlyX, onlyY, hitX, hitY, shared, totalX: ux.length, totalY: uy.length }
 }
@@ -688,10 +854,13 @@ const TERM_LINE =
 // 一起吃掉会让 TERM_LINE 的 `(?:\*\*|__)?` 前缀永远对不上
 const linesOf = (b) => {
   const out = []
-  for (const x of arr(b?.items)) out.push(str(x))
-  for (const r of arr(b?.rows)) out.push(`${str(r.k)}${str(r.a)}${str(r.b)}`)
+  // 条目和长文本字段都允许用 \n 分行，整段当一行就等于只认第一行
+  for (const x of arr(b?.items)) out.push(...str(x).split('\n'))
+  // 对比卡就是一张表：k 是术语、a 是全称，中间得有分隔符，
+  // 不然拼成「ATEaverage treatment effect」永远对不上 TERM_LINE
+  for (const r of arr(b?.rows)) out.push(`${str(r.k)}：${str(r.a)}${str(r.b)}`)
   for (const k of ['text', 'term', 'answer', 'detail'])
-    if (b?.[k]) out.push(str(b[k]))
+    if (b?.[k]) out.push(...str(b[k]).split('\n'))
   return out
     .map((x) => x.replace(/^[-*•·]\s+/, '').replace(/\s+/g, ' ').trim())
     .filter(Boolean)

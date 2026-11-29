@@ -420,8 +420,19 @@ function runReviseTool(ctx, name, raw) {
   const noSuch = () => reply(`没有 id 为「${id}」的块，这一下没生效。现有块 id：${ids()}`, '⚠ 找不到块')
 
   if (name === 'finish_revision') {
+    // 合并只做了一半：内容并进了新块，被并的那块还留着 —— 交差之后预览里就是两遍。
+    // 规则手册里写了「合并 = 1 块改写 + N−1 次 drop_block」，但没人核对，这里核对。
+    const wrote = ctx.wrote || new Set()
+    const ds = planDupes(plan, wrote).filter((d) => wrote.has(d.into.id) || wrote.has(d.src.id))
+    if (ds.length && (ctx.dupBounced || 0) < 2) {
+      ctx.dupBounced = (ctx.dupBounced || 0) + 1
+      return reply(halfMergeText(ds), '⚠ 合并没做完')
+    }
+    if (ds.length) {
+      const tail = `这一篇还有 ${ds.map((d) => `${d.src.id}/${d.into.id}`).join('、')} 在讲同一批条目，没并完。`
+      ctx.advice = [str(args.advice).trim(), tail].filter(Boolean).join(' ')
+    } else ctx.advice = str(args.advice).trim()
     ctx.title = stripMark(args.title)
-    ctx.advice = str(args.advice).trim()
     ctx.done = true
     return reply('收到，这一轮结束。', '✅ 交差')
   }
@@ -464,8 +475,9 @@ function runReviseTool(ctx, name, raw) {
     e.block = got.block
     e.section = got.section
     if (args.outside === true) e.outside = true
+    ctx.wrote?.add(e.id)
     return reply(
-      `已改写 ${e.id}。现在这一带：\n${nearby(plan, e.id)}`,
+      `已改写 ${e.id}。${dupWarn(plan, ctx.wrote, e.id)}现在这一带：\n${nearby(plan, e.id)}`,
       `✏ 改写一块（${TYPE_NAME[got.block.type] || got.block.type}）`,
     )
   }
@@ -488,8 +500,9 @@ function runReviseTool(ctx, name, raw) {
       outside: args.outside === true,
     }
     insertPlanned(plan, e, str(args.after).trim())
+    ctx.wrote?.add(e.id)
     return reply(
-      `已在「${secTitle(e.section)}」加了 1 块，临时 id 是 ${e.id}（后面还要动它就用这个 id）。现在这一带：\n${nearby(plan, e.id)}`,
+      `已在「${secTitle(e.section)}」加了 1 块，临时 id 是 ${e.id}（后面还要动它就用这个 id）。${dupWarn(plan, ctx.wrote, e.id)}现在这一带：\n${nearby(plan, e.id)}`,
       `➕ 新增一块 → ${secTitle(e.section)}`,
     )
   }
@@ -561,6 +574,85 @@ const unitsOf = (b) => {
     if (b[k]) out.push(String(b[k]))
   return out.map((x) => stripMark(x).trim()).filter((x) => x.length >= 8)
 }
+
+/* ---------- 合并做没做完：被并掉的那块还在不在 ---------- */
+
+// src 的条目有多少条在 other 里已经说过。返回命中数、总数、以及 src 独有的那几条
+// 两种口径：整块字面已经包含这一条（≥.75），或者 other 里有几乎一样的条目（≥.6）。
+// 前者管「整段被抄过去 / 几条并成一段」，后者管「条目逐条重列」
+const coveredBy = (src, other) => {
+  const mine = unitsOf(src)
+  if (!mine.length) return null
+  const otherFlat = flatOf(other)
+  const theirs = unitsOf(other).map((x) => flatOf({ text: x }))
+  let hit = 0
+  const rest = []
+  for (const t of mine) {
+    const f = flatOf({ text: t })
+    const inWhole = !!f && !!otherFlat && pairScore(f, otherFlat) >= 0.75
+    if (inWhole || (f && theirs.some((x) => pairScore(f, x) >= 0.6))) hit++
+    else rest.push(t)
+  }
+  // 一整段被整段抄过去：只有一条也算，但要求够长，免得一句话吻合就判成重复
+  if (hit === 1 && mine.length === 1 && mine[0].length < 40) return null
+  return hit >= 1 ? { hit, total: mine.length, rest } : null
+}
+
+// 全篇找「两块在讲同一批条目」。一对只报一次，方向取吸收方：
+// 这轮刚写过的那块优先当吸收方（内容并进了它）；都不是就看谁被盖得更彻底
+const planDupes = (plan, wrote = new Set()) => {
+  const live = arr(plan).filter((e) => e.block && e.block.type !== 'heading')
+  const out = []
+  for (let i = 0; i < live.length; i++) {
+    for (let j = i + 1; j < live.length; j++) {
+      const a = live[i]
+      const b = live[j]
+      const dirs = []
+      const ab = coveredBy(b.block, a.block)
+      if (ab) dirs.push({ src: b, into: a, ...ab })
+      const ba = coveredBy(a.block, b.block)
+      if (ba) dirs.push({ src: a, into: b, ...ba })
+      const ok = dirs.filter((d) => d.hit / d.total >= 0.6)
+      if (!ok.length) continue
+      ok.sort((x, y) => {
+        const xw = wrote.has(x.into.id) ? 1 : 0
+        const yw = wrote.has(y.into.id) ? 1 : 0
+        if (xw !== yw) return yw - xw
+        return y.hit / y.total - x.hit / x.total
+      })
+      out.push(ok[0])
+    }
+  }
+  return out
+}
+
+const clipLine = (s, n = 16) => {
+  const t = str(s)
+    .replace(/\*\*|__/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const head = t.match(/^([^：:]{1,10})[：:]/)
+  if (head) return head[1]
+  return t.length > n ? t.slice(0, n) + '…' : t
+}
+
+const restText = (d) => (d.rest.length ? `，${d.src.id} 里只剩「${d.rest.slice(0, 3).map((x) => clipLine(x)).join('」「')}」这几条是它独有的` : `，${d.src.id} 整块都被盖住了`)
+
+// 写完一块就提示一次：这块把另一块盖住了，那块不删预览里就是两遍
+const dupWarn = (plan, wrote, id) => {
+  const d = planDupes(plan, wrote || new Set()).find((x) => x.into.id === id || x.src.id === id)
+  if (!d) return ''
+  if (d.into.id === id)
+    return `⚠ ${d.src.id} 有 ${d.hit}/${d.total} 条跟这块讲的是同一件事${restText(d)} —— 合并要跟着 drop_block ${d.src.id} merged:true，不然预览里是两遍。\n`
+  return `⚠ 这块有 ${d.hit}/${d.total} 条 ${d.into.id} 里已经有了 —— 该改 ${d.into.id}（把补充写进它），别在这边重列一遍。\n`
+}
+
+const halfMergeText = (ds) =>
+  `先别交差：合并只做了一半，预览里会是两遍。\n` +
+  ds.map((d) => `- ${d.into.id} 和 ${d.src.id}：${d.total} 条里 ${d.hit} 条是同一件事${restText(d)}`).join('\n') +
+  `\n合并 = 1 块改写/新增 + N−1 次 drop_block（merged:true）。` +
+  `被盖住的整块直接 drop_block 掉；只剩几条独有的时候，要么把那几条也并进 ${ds[0].into.id} 再删，` +
+  `要么把 ${ds[0].into.id} 里重复的那几条撤回去、让两块各讲各的。这一下没交差。`
 
 /* ---------- 术语表：该并进原文那一块，不该单开一块 ---------- */
 
@@ -739,7 +831,19 @@ ${JSON.stringify(cur)}
         { role: 'user', content: intro },
       ]
 
-  const ctx = { plan: planOf(note), note, drops: [], splits: [], done: false, title: '', advice: '', reply: '', seq: 0 }
+  const ctx = {
+    plan: planOf(note),
+    note,
+    drops: [],
+    splits: [],
+    done: false,
+    title: '',
+    advice: '',
+    reply: '',
+    seq: 0,
+    wrote: new Set(),
+    dupBounced: 0,
+  }
   const tools = reviseTools(allowSplit)
   let fellBack = false
   // 思考开关一旦降级、或某一轮没产出思考内容，后面就一路关着：那几段 assistant 消息里

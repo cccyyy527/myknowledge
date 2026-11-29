@@ -226,6 +226,97 @@ function brief(v) {
 }
 
 
+// DeepSeek 新版模型的原生工具调用写法：它不按 OpenAI 协议把调用放进 tool_calls 字段，
+// 而是把 <｜｜DSML｜｜tool_calls>…</｜｜DSML｜｜tool_calls> 直接写进正文。网关没翻译这一层时，
+// 不认这种写法就会把一坨标记当成答案显示出来 —— 用户看到的是一串看不懂的标签，这一问等于白问。
+// 所以两种通道都收：先看 tool_calls，没有再从正文里把 DSML 抠出来。
+const DSML_TAG = '[｜|]{1,3}DSML[｜|]{1,3}'
+const RE_DSML_MARK = new RegExp(`<${DSML_TAG}`)
+const RE_DSML_BLOCK = new RegExp(
+  `<${DSML_TAG}\\s*(?:tool_)?calls>[\\s\\S]*?</${DSML_TAG}\\s*(?:tool_)?calls>`,
+  'g',
+)
+const RE_DSML_ANY = new RegExp(`</?${DSML_TAG}[^>]*>`, 'g')
+const RE_DSML_INVOKE = new RegExp(
+  `<${DSML_TAG}\\s*invoke\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)</${DSML_TAG}\\s*invoke>`,
+  'g',
+)
+const RE_DSML_PARAM = new RegExp(
+  `<${DSML_TAG}\\s*parameter\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)</${DSML_TAG}\\s*parameter>`,
+  'g',
+)
+
+export function parseDsml(text) {
+  const src = String(text || '')
+  const calls = []
+  for (const m of src.matchAll(RE_DSML_INVOKE)) {
+    const args = {}
+    for (const p of m[2].matchAll(RE_DSML_PARAM)) {
+      const v = p[2].trim()
+      // 结构化的参数（blocks、checks 这些）在 DSML 里是 JSON 文本，还原成对象再序列化回去，
+      // 否则 runTool 里拿到的是一串字符串而不是数组
+      try {
+        args[p[1]] = /^[[{]/.test(v) ? JSON.parse(v) : v
+      } catch {
+        args[p[1]] = v
+      }
+    }
+    calls.push({
+      id: `call_dsml_${calls.length}_${Date.now().toString(36)}`,
+      type: 'function',
+      function: { name: m[1], arguments: JSON.stringify(args) },
+    })
+  }
+  return {
+    calls,
+    text: src.replace(RE_DSML_BLOCK, '').replace(RE_DSML_ANY, '').trim(),
+  }
+}
+
+// 标记跨 chunk 会断开，所以尾巴留一小截先不吐；一旦认出标记就彻底静音，
+// 后面整段都是工具调用内容，不该当成答案显示给用户
+const DSML_HOLD = 16
+export function dsmlMute(onDelta) {
+  let hold = ''
+  let text = ''
+  let muted = false
+  const push = (s) => {
+    if (!s) return
+    text += s
+    onDelta && onDelta(s, text)
+  }
+  return {
+    get text() {
+      return text
+    },
+    feed(chunk) {
+      if (muted) return
+      hold += chunk
+      // 必须在整段缓冲里找：每次待放行的那截只有几字节，标记永远凑不齐在里面
+      const at = hold.search(RE_DSML_MARK)
+      if (at >= 0) {
+        muted = true
+        const vis = hold.slice(0, at)
+        hold = ''
+        push(vis)
+        return
+      }
+      if (hold.length <= DSML_HOLD) return
+      const head = hold.slice(0, hold.length - DSML_HOLD)
+      hold = hold.slice(head.length)
+      push(head)
+    },
+    flush() {
+      const rest = hold
+      hold = ''
+      if (muted || !rest) return
+      const at = rest.search(RE_DSML_MARK)
+      if (at >= 0) muted = true
+      push(at >= 0 ? rest.slice(0, at) : rest)
+    },
+  }
+}
+
 export function chat(messages, { cfg, temperature = 0.3, maxTokens = 3000, signal, onNoThinking } = {}) {
   const c = cfg || loadAI()
   const once = (cc) => {
@@ -270,10 +361,10 @@ export function chatStream(
   messages,
   { cfg, temperature = 0.3, maxTokens = 2000, onDelta, onThink, signal } = {},
 ) {
-  let full = ''
   let finish = ''
   let reasoning = ''
   let sample = ''
+  const sink = dsmlMute(onDelta)
   const mt = budgetOf(maxTokens, cfg)
   return request(
     cfg,
@@ -290,14 +381,14 @@ export function chatStream(
         }
         const delta = ch?.delta?.content || ''
         if (!delta) return
-        full += delta
-        onDelta && onDelta(delta, full)
+        sink.feed(delta)
       })
-      if (!full)
+      sink.flush()
+      if (!sink.text)
         throw new Error(
           noContent({ finish, reasoningChars: reasoning.length, maxTokens: mt, raw: sample }),
         )
-      return full
+      return sink.text
     },
   )
 }
@@ -409,10 +500,12 @@ export function chatStreamTools(
       body.tool_choice = toolChoice || 'auto'
     }
     const calls = []
-    let full = ''
+    const sink = dsmlMute(onDelta)
+    let raw = ''
     let finish = ''
     let reasoning = ''
     let sample = ''
+    // 标记开头是 <｜｜DSML｜｜，跨 chunk 会断开，交给 dsmlMute 静音处理
     return request(cc, body, { signal }, async (res) => {
       await readSse(res, (j) => {
         if (!sample) sample = brief(j)
@@ -425,8 +518,8 @@ export function chatStreamTools(
           onThink && onThink(delta.reasoning_content, reasoning)
         }
         if (delta.content) {
-          full += delta.content
-          onDelta && onDelta(delta.content, full)
+          raw += delta.content
+          sink.feed(delta.content)
         }
         for (const [i, tc] of (delta.tool_calls || []).entries()) {
           const at = Number.isInteger(tc.index) ? tc.index : i
@@ -438,12 +531,34 @@ export function chatStreamTools(
           if (tc.function?.arguments) cur.function.arguments += tc.function.arguments
         }
       })
-      const toolCalls = calls
+      sink.flush()
+      let text = sink.text
+      let toolCalls = calls
         .filter(Boolean)
         .filter((x) => x.function.name)
         .map((x, i) => ({ ...x, id: x.id || `call_${Date.now().toString(36)}_${i}` }))
+      // 结构化通道没给调用，但正文里出现了 DSML：把它翻译成正常的工具调用接着跑
+      if (!toolCalls.length && RE_DSML_MARK.test(raw)) {
+        const parsed = parseDsml(raw)
+        if (parsed.calls.length) {
+          toolCalls = parsed.calls
+          text = parsed.text
+        } else {
+          // 标记进来了却解析不出完整调用：多半是输出撞到上限，标签从中间断掉了
+          const e = new Error(
+            finish === 'length'
+              ? '模型把工具调用写成了文本，而且撞到了输出上限被截断。把问题问小一点，或重试一次。'
+              : '模型把工具调用写成了文本，但格式不完整，这一轮没有执行。重试一次试试。',
+          )
+          e.starved = true
+          throw e
+        }
+      } else if (RE_DSML_MARK.test(text)) {
+        // 两个通道同时出现时静音会漏掉后半段，这里再剥一次，别把标记当答案显示
+        text = parseDsml(text).text
+      }
       // 一句话没给、工具也没调，这一轮就是空的：早点说清原因，别让 agent 白转到第 6 轮
-      if (!full && !toolCalls.length) {
+      if (!text && !toolCalls.length) {
         const e = new Error(
           noContent({ finish, reasoningChars: reasoning.length, maxTokens: mt, raw: sample }),
         )
@@ -452,7 +567,7 @@ export function chatStreamTools(
       }
       // thinking 是「这一轮到底有没有开思考」：调用方要靠它决定要不要把 reasoning_content
       // 原样回传给 API，降级重跑过的那一轮是 false
-      return { text: full, toolCalls, reasoning, thinking: on }
+      return { text, toolCalls, reasoning, thinking: on }
     }).catch((e) => {
       // 端点压根不认 tools / functions 时才值得退回预检索流程：只认 4xx 里明确提到 tools 的报错，
       // 别让「超时」「没返回内容」这种偶发错误把 agent 永久关掉

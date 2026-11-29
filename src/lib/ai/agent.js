@@ -13,11 +13,15 @@ import { systemFor } from './skills/index.js'
 /* ---------- L3.5：agent —— 模型自己查、自己读、自己归档 ---------- */
 
 // 工具轮数上限：正常的问答 1～3 轮就够。归档那步会额外做一次程序复核、
-// 可能打回重来一次，所以留得比从前宽，但只要绕圈就要收
-export const MAX_ROUNDS = 10
+// 可能打回重来一次；一轮里要改的笔记越多，read + save 的往返越多，所以留得宽一些，
+// 但只要绕圈就要收
+export const MAX_ROUNDS = 18
 
-// 打回的总次数上限：复核能救人，也能把轮数全烧在同一个错误上
-const MAX_BOUNCE = 3
+// 一次最多提几篇：不设上限，模型会把一条答案拆成十处改动，用户根本确认不过来
+const MAX_PROPOSALS = 8
+
+// 打回次数上限（按篇分开算）：复核能救人，也能把轮数全烧在同一个错误上
+const MAX_BOUNCE = 6
 
 const SECTION_IDS = ['core', 'detail', 'qa', 'pitfall', 'todo']
 
@@ -113,7 +117,7 @@ export const TOOLS = [
     function: {
       name: 'save_note',
       description:
-        '提交一份归档提案（不会直接写盘，用户要确认）。只有用户让你存成笔记、或让你改已有笔记时才调用。',
+        '提交归档提案（不会直接写盘，用户要逐篇确认）。只有用户让你存成笔记、或让你改已有笔记时才调用。一次调用只管一篇笔记；这一轮确实有好几篇都要动，就按篇连着调用多次——每次都可能提，但总篇数有上限，别把同义内容拆成很多篇。',
       parameters: {
         type: 'object',
         properties: {
@@ -184,6 +188,57 @@ function citeIndex(ctx, note) {
   ctx.refs.push({ id: note.id, title: note.title })
   return ctx.refs.length
 }
+
+// 打回次数按篇分开算：以前是一个全局计数，一轮里改三篇时会被某一篇吃光，
+// 别篇再错就没人救得了
+const bounceKey = (args) => str(args.noteId) || str(args.nearNoteId) || 'new'
+const bouncedOut = (ctx, key) => (ctx.bounceBy.get(key) || 0) >= MAX_BOUNCE
+const bumpBounce = (ctx, key) => ctx.bounceBy.set(key, (ctx.bounceBy.get(key) || 0) + 1)
+
+// 提案按「一篇一条」攒着：以前是单个 ctx.proposal，第二次调用直接把第一篇覆盖掉，
+// 界面上还看不出异常。同一篇再提一次就用新的顶掉旧的（edit 是例外：两批改动合起来重算，
+// 「先改三处、再补一处」是最常见的追加意图）
+function putProposal(ctx, item) {
+  const at = item.noteId ? ctx.proposals.findIndex((p) => p.noteId === item.noteId) : -1
+  if (at < 0 && ctx.proposals.length >= MAX_PROPOSALS) return false
+  if (at < 0) {
+    ctx.proposals.push(item)
+    return true
+  }
+  const old = ctx.proposals[at]
+  if (old.target === 'edit' && item.target === 'edit') {
+    const note = liveNoteById(item.noteId)
+    const plan = note ? planEdits(note, [...old.rawEdits, ...item.rawEdits]) : null
+    if (plan?.changed.length) {
+      item.rawEdits = [...old.rawEdits, ...item.rawEdits]
+      item.edits = plan.changed
+      item.blocks = plan.blocks
+      item.skipped = plan.skipped
+      item.reason = item.reason || old.reason
+    }
+  }
+  // 同一篇追加两批块（「先补结论、再补个坑」）也合起来，别让后一批顶掉前一批
+  if (old.target === 'exist' && item.target === 'exist' && old.blocks?.length) {
+    item.blocks = [...old.blocks, ...(item.blocks || [])]
+    item.checks = writeChecks(item.blocks, { note: liveNoteById(item.noteId) })
+  }
+  ctx.proposals.splice(at, 1, item)
+  return true
+}
+
+// 让模型知道「已经有几篇了、还剩几个名额」：不给数字，它会一直提下去
+function tally(ctx) {
+  const n = ctx.proposals.length
+  const left = MAX_PROPOSALS - n
+  return left > 0
+    ? `这一轮已有 ${n} 篇待确认。还有别的篇确实要动，就继续调 save_note（最多再 ${left} 篇）；没有了就别再调。`
+    : `这一轮已有 ${n} 篇待确认，到上限了，别再提新的。`
+}
+
+const tooMany = (ctx) => ({
+  content: `一次最多提 ${MAX_PROPOSALS} 篇，现在已经满了。挑这次最该改的几篇留下，别的下次再说。`,
+  summary: `🗂 提案过多（已 ${ctx.proposals.length} 篇）`,
+})
 
 async function runTool(ctx, call) {
   const name = call.function?.name || ''
@@ -260,19 +315,21 @@ async function runTool(ctx, call) {
           summary: '🗂 提案无效（块 id 对不上）',
         }
       }
-      ctx.proposal = {
+      const ok = putProposal(ctx, {
         target: 'edit',
         noteId: note.id,
         noteTitle: note.title,
         reason: stripMark(str(args.reason)),
+        rawEdits: Array.isArray(args.edits) ? args.edits : [],
         edits: plan.changed,
         blocks: plan.blocks,
         skipped: plan.skipped,
-      }
+      })
+      if (!ok) return tooMany(ctx)
       const n = plan.changed.length
       const drop = plan.skipped.length ? `，另有 ${plan.skipped.length} 处对不上被丢掉` : ''
       return {
-        content: `提案已记录：改《${note.title}》${n} 处${drop}。用户会看到改动前后的对照，可以改也可以取消——不要再提交一遍，也不要在正文里复述。`,
+        content: `提案已记录：改《${note.title}》${n} 处${drop}。${tally(ctx)}用户会看到改动前后的对照，可以改也可以取消——不要在正文里复述这些改动。`,
         summary: `🗂 改《${note.title}》${n} 处`,
       }
     }
@@ -310,9 +367,10 @@ async function runTool(ctx, call) {
       signal: ctx.signal,
     })
     const targetId = mode === 'exist' ? oldNote.id : ''
+    const bkey = bounceKey(args)
     const same = review.dup.filter((x) => x.v === 'same')
-    if (same.length && ctx.bounce < MAX_BOUNCE) {
-      ctx.bounce += 1
+    if (same.length && !bouncedOut(ctx, bkey)) {
+      bumpBounce(ctx, bkey)
       return {
         content: sameIssue(same, targetId),
         summary: `🗂 打回：库里已有同一件事（${same.length} 处）`,
@@ -331,20 +389,20 @@ async function runTool(ctx, call) {
 
     // 新建是最省事但也最容易造重复的选项。库里查到过候选、却没读过任何一篇就新建，
     // 一律打回：先看一遍再决定，这是「总是倾向新建」的主要来源。
-    if (mode === 'new' && ctx.seen.size && ctx.bounce < MAX_BOUNCE) {
+    if (mode === 'new' && ctx.seen.size && !bouncedOut(ctx, bkey)) {
       if (!near) {
         const cands = [...ctx.seen.values()]
           .sort((a, b) => b.count - a.count)
           .map((h) => `- 《${h.title}》（id: ${h.id}）${h.empty ? '空笔记' : `已有 ${h.count} 块`}`)
           .join('\n')
-        ctx.bounce += 1
+        bumpBounce(ctx, bkey)
         return {
           content: `库里查到过这些相关笔记，你不能直接新建：\n${cands}\n先 read_note 读最接近的那篇，然后二选一——能装下就改成 mode=exist / edit；确实装不下就继续 new，但要把那篇填进 nearNoteId，并在 nearNoteWhy 里说清为什么放不进它。`,
           summary: '🗂 打回：新建前没读候选笔记',
         }
       }
       if (!ctx.read.has(near.id)) {
-        ctx.bounce += 1
+        bumpBounce(ctx, bkey)
         return {
           content: `nearNoteId 指向《${near.title}》，但你这一轮没读过它的正文。先 read_note（id: ${near.id}）看清楚它已经写了什么，再回答「这次内容放进去合不合适」。`,
           summary: `🗂 打回：没读《${near.title}》就判它不合适`,
@@ -352,8 +410,8 @@ async function runTool(ctx, call) {
       }
     }
     // agent 压根没搜过库：程序按这次内容检索出来的那篇，就是它该先看的那篇
-    if (mode === 'new' && !ctx.seen.size && better && ctx.bounce < MAX_BOUNCE) {
-      ctx.bounce += 1
+    if (mode === 'new' && !ctx.seen.size && better && !bouncedOut(ctx, bkey)) {
+      bumpBounce(ctx, bkey)
       return {
         content: `你要新建一篇，但按这次内容在库里检索，最接近的是《${better.title}》（id: ${better.id}）。先 read_note 看它已经写了什么：能装下就改成 mode=exist / edit 写进去；确实装不下再继续 new，并把 nearNoteId 填 ${better.id}、nearNoteWhy 一句话说清为什么它装不下。`,
         summary: `🗂 打回：没看《${better.title}》就新建`,
@@ -373,17 +431,20 @@ async function runTool(ctx, call) {
           }
         : null
     const checks = writeChecks(blocks, { note: mode === 'exist' ? oldNote : null, soft })
-    ctx.proposal = {
+    const ok = putProposal(ctx, {
       target: mode,
       title: str(args.title),
       topicId,
       noteId: mode === 'exist' ? oldNote.id : '',
+      noteTitle: mode === 'exist' ? oldNote.title : str(args.title),
       section: SECTIONS.some((s) => s.id === args.section) ? args.section : blocks[0].section || 'core',
       reason: stripMark(str(args.reason)),
+      rawEdits: [],
       blocks,
       alt,
       checks,
-    }
+    })
+    if (!ok) return tooMany(ctx)
     const where =
       mode === 'exist'
         ? `写进《${oldNote.title}》${blocks.length} 块`
@@ -392,7 +453,7 @@ async function runTool(ctx, call) {
       .filter(Boolean)
       .join('；')
     return {
-      content: `提案已记录：${where}${extra ? `（${extra} 会一并给用户看）` : ''}。用户可以改也可以取消——不要再提交一遍，也不要在正文里复述这些块。`,
+      content: `提案已记录：${where}${extra ? `（${extra} 会一并给用户看）` : ''}。${tally(ctx)}用户会看到这些内容，可以改也可以取消——不要在正文里复述。`,
       summary: `🗂 归档：${where}${checks.length ? `（${checks.length} 条提示）` : ''}`,
     }
 
@@ -421,13 +482,14 @@ export async function agentRun({
   const cited = refs.map((r) => ({ id: r.id, note: liveNoteById(r.id) })).filter((x) => x.note)
   const ctx = {
     refs: refs.map((r) => ({ ...r })),
-    proposal: null,
+    // 一轮里可以提多篇：一篇一条，面板上逐篇确认
+    proposals: [],
     seen: new Map(cited.map((x) => [x.id, noteBrief(x.note, 0)])),
     read: new Set(cited.map((x) => x.id)),
-    // 写库复核要用的东西：模型配置、外部取消、以及「打回得了几次」的计数
+    // 写库复核要用的东西：模型配置、外部取消、以及「打回得了几次」的计数（按篇分开）
     cfg: conf,
     signal,
-    bounce: 0,
+    bounceBy: new Map(),
   }
   // 思考开关一旦降级或这一轮没产出思考内容，后面就一路关着：历史里的 assistant 消息已经
   // 缺 reasoning_content，DeepSeek 在思考模式下会因此直接 400，补不回来了
@@ -469,7 +531,14 @@ export async function agentRun({
   // 轮数用尽时再要一轮，这次不许调工具：拿已经查到的材料给个答案，比直接报错有用得多
   if (!answer) answer = (await call({ toolChoice: 'none' })).text
   if (!answer) throw new Error(`模型查了 ${MAX_ROUNDS} 轮还没给出答案，换个问法试试`)
-  return { text: answer, refs: ctx.refs, proposal: ctx.proposal, messages: msgs }
+  return {
+    text: answer,
+    refs: ctx.refs,
+    proposals: ctx.proposals,
+    // 老的两条路（一次性归档、以及只取一份提案的调用方）继续能用
+    proposal: ctx.proposals[0] || null,
+    messages: msgs,
+  }
 }
 
 // history 只放最近几轮问答，别把整段对话灌进去

@@ -983,6 +983,28 @@ code { font-family: var(--mono); font-size: 0.9em; }
   font-size: 15px; line-height: 1; padding: 0 4px; border-radius: 4px;
 }
 .ask-save-x:hover { background: #f1f0ed; color: var(--ink); }
+/* 一轮里要改好几篇：一行 tab，点哪篇确认哪篇 */
+.ask-save-tabs {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px;
+  padding-bottom: 8px; border-bottom: 1px dashed var(--line);
+}
+.ask-save-tab {
+  display: flex; align-items: baseline; gap: 5px; max-width: 100%;
+  padding: 4px 9px; font-size: 11.5px; cursor: pointer;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel); color: var(--ink-2);
+}
+.ask-save-tab:hover { border-color: var(--accent); }
+.ask-save-tab.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.ask-save-tab.off { opacity: .5; text-decoration: line-through; }
+.ask-save-tab-n { flex: 0 0 auto; color: var(--ink-3); }
+.ask-save-tab.on .ask-save-tab-n { color: var(--accent); }
+.ask-save-tab-t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ask-save-keep {
+  display: flex; align-items: center; gap: 5px; margin-top: 8px;
+  font-size: 11.5px; color: var(--ink-2); cursor: pointer;
+}
+.ask-save-keep.off { color: var(--ink-3); }
 .ask-save-box .ai-pick { margin-top: 8px; }
 .ask-save-path { font-size: 11px; color: var(--ink-3); margin: 6px 0 0; }
 .ask-save-pv { max-height: 26vh; margin-top: 10px; padding: 2px 10px 10px; }

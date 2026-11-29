@@ -209,10 +209,10 @@ const ask = async (preset) => {
         turn.used = r.refs
         turn.messages = r.messages
         // 用户当场让它改笔记时，agent 会直接提交提案 —— 这里把面板打开，别只留一句「提案已记录」
-        if (r.proposal) {
+        if (r.proposals?.length || r.proposal) {
           const s = blankSaving(turn)
           s.idx = turns.value.length - 1
-          applyProposal(s, r.proposal)
+          applyProposal(s, r.proposals?.length ? r.proposals : r.proposal, turn)
           saving.value = s
         }
         done = true
@@ -326,18 +326,50 @@ const splitOutside = (text) => {
 
 /* ---------- 把一条回答存成笔记 ---------- */
 
-const saving = ref(null) // { idx, mode, topicId, noteId, section, outside, title, blocks, reason, analyzing, err }
+const saving = ref(null) // { idx, active, items: [...], analyzing, err, trace }
 
 // 面板里改的是哪一条回答
 const savingTurn = computed(() => (saving.value ? turns.value[saving.value.idx] : null))
 
 const blankTitle = (q) => (q.length > 38 ? q.slice(0, 38) + '…' : q)
 
-// 提案落到面板字段上：agent 自己提交的提案、和「存成笔记」让 AI 判断，都走这里
-const applyProposal = (s, r) => {
+// 提案落到面板字段上：agent 自己提交的提案、和「存成笔记」让 AI 判断，都走这里。
+// 一篇笔记一个 item，面板上按卡片逐篇确认
+let itemSeq = 0
+const blankItem = (t) => {
+  const srcNote = t?.used?.[0] && liveNoteById(t.used[0].id)
+  const anyTopic = flattenTopics(state.domains[0]?.id, true)[0]?.topic?.id || ''
+  return {
+    key: `it${++itemSeq}`,
+    off: false,
+    mode: 'new',
+    topicId: srcNote?.topicId || anyTopic,
+    noteId: srcNote?.id || liveNotes()[0]?.id || '',
+    noteTitle: '',
+    section: 'qa',
+    title: t ? blankTitle(t.q) : '',
+    moveTo: '',
+    blocks: null,
+    edits: [],
+    offEdits: [],
+    plan: null,
+    skipped: [],
+    reason: '',
+    alt: null,
+    checks: [],
+    touchedTitle: false,
+  }
+}
+
+const applyItem = (r, prev, t) => {
+  const s = blankItem(t)
+  if (prev?.touchedTitle) {
+    s.title = prev.title
+    s.touchedTitle = true
+  }
   s.reason = stripMark(r.reason || '')
-  s.err = ''
   s.alt = r.alt || null
+  s.noteTitle = r.noteTitle || liveNoteById(r.noteId)?.title || ''
   // 走 agent 归档的提案自带复核结果；退回一次性归档判断的那条路没有，就在这儿补算一遍：
   // 程序能算出来的毛病，没必要等用户落库后自己通读才发现
   s.checks =
@@ -349,51 +381,39 @@ const applyProposal = (s, r) => {
     s.noteId = r.noteId
     s.blocks = null
     s.edits = r.edits || []
-    s.offEdits = []
     s.plan = r.blocks || []
     s.skipped = r.skipped || []
-    return
+    return s
   }
   s.blocks = r.blocks
   s.mode = r.target
   s.section = r.section
-  s.edits = []
-  s.offEdits = []
-  s.plan = null
-  s.skipped = []
   if (r.target === 'exist') s.noteId = r.noteId
   else {
     s.topicId = r.topicId
     // 模型给的标题更像笔记名，但用户改过的就别覆盖
     if (r.title && !s.touchedTitle) s.title = stripMark(r.title)
   }
+  return s
 }
 
-const blankSaving = (t) => {
-  const srcNote = t.used[0] && liveNoteById(t.used[0].id)
-  const anyTopic = flattenTopics(state.domains[0]?.id, true)[0]?.topic?.id || ''
-  return {
-    idx: null,
-    mode: 'new',
-    topicId: srcNote?.topicId || anyTopic,
-    noteId: srcNote?.id || liveNotes()[0]?.id || '',
-    section: 'qa',
-    title: blankTitle(t.q),
-    moveTo: '',
-    blocks: null,
-    edits: [],
-    offEdits: [],
-    plan: null,
-    skipped: [],
-    reason: '',
-    alt: null,
-    checks: [],
-    analyzing: false,
-    err: '',
-    trace: [],
-    touchedTitle: false,
-  }
+// 一次可以有几篇：老调用方（一次性归档）只给一个提案，也当一条处理
+const applyProposal = (s, r, t) => {
+  const list = Array.isArray(r) ? r : r ? [r] : []
+  s.err = ''
+  s.items = list.length ? list.map((x, i) => applyItem(x, s.items[i], t)) : [blankItem(t)]
+  s.active = 0
 }
+
+const blankSaving = (t) => ({
+  idx: null,
+  active: 0,
+  items: [blankItem(t)],
+  reason: '',
+  analyzing: false,
+  err: '',
+  trace: [],
+})
 
 const analyze = async (idx) => {
   const t = turns.value[idx]
@@ -417,9 +437,9 @@ const analyze = async (idx) => {
             scroll()
           },
         })
-        if (out.proposal) {
+        if (out.proposals?.length || out.proposal) {
           t.messages = out.messages
-          r = out.proposal
+          r = out.proposals?.length ? out.proposals : out.proposal
         }
       } catch (e) {
         if (e.name === 'AbortError') throw e
@@ -436,7 +456,7 @@ const analyze = async (idx) => {
       })
     }
     if (saving.value !== s) return
-    applyProposal(s, r)
+    applyProposal(s, r, t)
   } catch (e) {
     if (saving.value === s) s.err = String(e.message || e)
   } finally {
@@ -467,65 +487,72 @@ const doSave = () => {
   if (!t || !s || s.analyzing) return
 
   const refs = t.used.map((x) => ({ id: x.id, title: x.title }))
-  const ai = s.blocks?.length ? attachRefs(s.blocks, refs) : null
-  const body = ai || plainBlocks(t)
-
   const clean = (list) => cleanBlocks(list, newBlockId)
-  // 落完库把这次写入记进流水：面板一关就找不回来的那种反悔，不该再有了
-  const log = (undo, note) =>
-    logRun({
-      kind: 'ask',
-      question: t.q,
-      answer: '',
-      lines: [`《${note.title}》${s.mode === 'edit' ? `改 ${(s.edits || []).length - (s.offEdits || []).length} 处` : `加 ${s.blocks?.length || 0} 块`}`],
-      undo,
-    })
+  const items = (s.items || []).filter((it) => !it.off)
+  if (!items.length) return
 
-  if (s.mode === 'edit') {
-    const note = liveNoteById(s.noteId)
-    const picked = (s.edits || []).filter((_, i) => !(s.offEdits || []).includes(i))
-    if (!note || !picked.length) return
-    const before = snapOf(note)
-    note.blocks = applyChanges(note, picked)
-    touchNote(note)
-    log({ notes: [{ id: note.id, before, made: [] }] }, note)
-    saving.value = null
-    emit('close')
-    router.push(`/n/${note.id}`)
-    return
-  }
+  // 一次可以写多篇：快照攒成一份 undo，撤销的时候一次全退回去（跟跨笔记那边一个路子）
+  const undo = { notes: [] }
+  const lines = []
+  const wrote = new Set()
+  let first = ''
 
-  if (s.mode === 'exist') {
-    const note = liveNoteById(s.noteId)
-    if (!note) return
-    const before = snapOf(note)
-    if (ai) {
-      // AI 已经把每块归好段了，按段落分别拼进去
-      for (const sec of SECTIONS) {
-        const items = clean(ai.filter((b) => (b.section || 'core') === sec.id))
-        if (items.length) insertBlocks(note, sec.title, items)
-      }
-    } else {
-      const sec = SECTIONS.find((x) => x.id === s.section) || SECTIONS[0]
-      insertBlocks(note, sec.title, clean(body))
+  for (const it of items) {
+    const ai = it.blocks?.length ? attachRefs(it.blocks, refs) : null
+    const body = ai || plainBlocks(t)
+
+    if (it.mode === 'edit') {
+      const note = liveNoteById(it.noteId)
+      const picked = (it.edits || []).filter((_, i) => !(it.offEdits || []).includes(i))
+      if (!note || !picked.length || wrote.has(note.id)) continue
+      const before = snapOf(note)
+      note.blocks = applyChanges(note, picked)
+      touchNote(note)
+      undo.notes.push({ id: note.id, before, made: [] })
+      lines.push(`《${note.title}》改 ${picked.length} 处`)
+      wrote.add(note.id)
+      first = first || note.id
+      continue
     }
-    touchNote(note)
-    if (s.moveTo && s.moveTo !== note.topicId) moveNote(note.id, s.moveTo)
-    log({ notes: [{ id: note.id, before, made: [] }] }, note)
-    saving.value = null
-    emit('close')
-    router.push(`/n/${note.id}`)
-    return
+
+    if (it.mode === 'exist') {
+      const note = liveNoteById(it.noteId)
+      if (!note || wrote.has(note.id)) continue
+      const before = snapOf(note)
+      if (ai) {
+        // AI 已经把每块归好段了，按段落分别拼进去
+        for (const sec of SECTIONS) {
+          const list = clean(ai.filter((b) => (b.section || 'core') === sec.id))
+          if (list.length) insertBlocks(note, sec.title, list)
+        }
+      } else {
+        const sec = SECTIONS.find((x) => x.id === it.section) || SECTIONS[0]
+        insertBlocks(note, sec.title, clean(body))
+      }
+      touchNote(note)
+      if (it.moveTo && it.moveTo !== note.topicId) moveNote(note.id, it.moveTo)
+      undo.notes.push({ id: note.id, before, made: [] })
+      lines.push(`《${note.title}》加 ${ai?.length || body.length} 块`)
+      wrote.add(note.id)
+      first = first || note.id
+      continue
+    }
+
+    if (!it.topicId) continue
+    const note = createNote(it.topicId)
+    note.title = (it.title || '').trim() || blankTitle(t.q)
+    note.blocks = idifyBlocks(clean(ai ? assembleBlocks(ai) : body))
+    undo.notes.push({ id: '', before: null, made: [note.id] })
+    lines.push(`新建《${note.title}》${note.blocks.length} 块`)
+    first = first || note.id
   }
 
-  if (!s.topicId) return
-  const note = createNote(s.topicId)
-  note.title = (s.title || '').trim() || blankTitle(t.q)
-  note.blocks = idifyBlocks(clean(ai ? assembleBlocks(ai) : body))
-  log({ notes: [{ id: '', before: null, made: [note.id] }] }, note)
+  if (!undo.notes.length) return
+  // 落完库把这次写入记进流水：面板一关就找不回来的那种反悔，不该再有了
+  logRun({ kind: 'ask', question: t.q, answer: '', lines, undo })
   saving.value = null
   emit('close')
-  router.push(`/n/${note.id}`)
+  if (first) router.push(`/n/${first}`)
 }
 
 </script>

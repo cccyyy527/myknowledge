@@ -13,7 +13,7 @@ import {
   qaHalf,
 } from './schema.js'
 import { planEdits, dupBlocks, dupIssue } from './block-edit.js'
-import { reviewWrite, sameIssue, partIssue, writeChecks } from './place.js'
+import { reviewWrite, sameIssue, partIssue, writeChecks, overlapChecks } from './place.js'
 import { topicCatalog, topicExists, fallbackTopicId } from './topics.js'
 import { trimHistory } from './ask.js'
 import { systemFor } from './skills/index.js'
@@ -332,6 +332,9 @@ async function runTool(ctx, call) {
           summary: `🗂 打回：${halfEdit.length} 张问答卡没答法`,
         }
       }
+      // 往原块后面 insert 一块「术语表」也算重复：这几条原块里已经有了（改块那一路也要提）
+      const after = plan.changed.map((x) => x.after).filter(Boolean)
+      const checks = overlapChecks(after, note)
       const ok = putProposal(ctx, {
         target: 'edit',
         noteId: note.id,
@@ -341,13 +344,15 @@ async function runTool(ctx, call) {
         edits: plan.changed,
         blocks: plan.blocks,
         skipped: plan.skipped,
+        checks,
       })
       if (!ok) return tooMany(ctx)
       const n = plan.changed.length
       const drop = plan.skipped.length ? `，另有 ${plan.skipped.length} 处对不上被丢掉` : ''
+      const tip = checks.length ? `，${checks.length} 条复核提示` : ''
       return {
-        content: `提案已记录：改《${note.title}》${n} 处${drop}。${tally(ctx)}用户会看到改动前后的对照，可以改也可以取消——不要在正文里复述这些改动。`,
-        summary: `🗂 改《${note.title}》${n} 处`,
+        content: `提案已记录：改《${note.title}》${n} 处${drop}${tip}。${tally(ctx)}用户会看到改动前后的对照，可以改也可以取消——不要在正文里复述这些改动。`,
+        summary: `🗂 改《${note.title}》${n} 处${tip}`,
       }
     }
 
@@ -409,7 +414,7 @@ async function runTool(ctx, call) {
     }
     // 部分重叠：内容不重复，但落点错了——那几块正是已有那一块往下该说的话。
     // 以前只写进面板当提示，模型和用户都容易直接点「采用」，于是原块旁边又多堆四块。
-    // 打回一次，把块 id 直接给出来，让它用 op=insert 挂上去
+    // 打回一次，把块 id 直接给出来：补全称用 op=replace 改原块，真新增才 op=insert 紧跟其后
     const soft = review.dup.filter((x) => x.v === 'part')
     const inNote = targetId ? soft.filter((x) => x.note?.id === targetId && x.old) : []
     const pkey = `${targetId || 'new'}-part`

@@ -37,8 +37,11 @@ function blockFromPatch(raw, old, isNew) {
     : SECTIONS.some((s) => s.id === old.section)
       ? old.section
       : 'core'
-  // 新插入的块按类型归位，别让问答卡落到 core；改已有块则尊重它现在所在那段
-  const [nb] = normalizeBlocks([{ ...raw, type, section: isNew ? homeSection(type, section) : section }])
+  // 新插入的块按类型归位，别让问答卡落到 core；改已有块则尊重它现在所在那段。
+  // 改已有块时没给的字段继承老块：只补一条 items、只换 answer 的时候，
+  // 模型不该被迫把整块重抄一遍——重抄就会漏字段，漏了就会被判成「内容为空」跳过
+  const base = isNew ? {} : old
+  const [nb] = normalizeBlocks([{ ...base, ...raw, type, section: isNew ? homeSection(type, section) : section }])
   return nb ? { ...nb, id } : null
 }
 

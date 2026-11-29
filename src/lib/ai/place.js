@@ -55,7 +55,7 @@ const JUDGE_SYSTEM = `你在校对一个人的数据分析面试知识库。用�
 
 判断 A（查重）：新块和候选笔记里已有的块，是不是在讲同一件事。
 - same：同一件事，只是措辞不同。例：「按 99.5% 分位缩尾」和「对极端值做截断」是同一件事；「σ² 越大样本越多」和「方差决定样本量」也是。
-- part：有重叠，但新块确实多说了东西——该并进那一块，而不是在它旁边再加一块。补英文全称、补别名（ATT 也叫 ATET）、给同一批术语再补一句解释，都算 part，不算 diff。
+- part：有重叠，但新块确实多说了东西——该并进那一块，而不是在它旁边再加一块。补英文全称、补别名（ATT 也叫 ATET）、给同一批术语再补一句解释、把原块那几条重新排成一张术语表，都算 part，不算 diff。
 - diff：两件事。diff 的那条不要输出。
 
 判断 B（落点）：这批新块最该写进候选里的哪一篇。
@@ -176,9 +176,57 @@ export function sameIssue(dups, chosenId = '') {
 export function partIssue(hits, note) {
   const rows = hits.map((d) => {
     const at = d.old?.id ? `[#${d.old.id}]「${labelOf(d.old)}」` : `这篇里已有的一块「${labelOf(d.old)}」`
-    return `- 新块 N${d.i + 1}「${labelOf(d.block)}」接在${at}后面${d.why ? `（${d.why}）` : ''}`
+    return `- 新块 N${d.i + 1}「${labelOf(d.block)}」＝ ${at} 那一块往下该说的话${d.why ? `（${d.why}）` : ''}`
   })
-  return `这几块不是新东西，是在《${note.title}》已有的内容上往下说一层。现在这么写，它们会落到段尾，原文和补充之间隔着好几块，读的人要自己拼。\n${rows.join('\n')}\n改成 mode=edit，用 op=insert 一块一块挂在上面那些块后面（afterBlockId 填 [#] 里的 id；要连挂几块就一条接一条，每条接在上一块自己的 id 后面）。确实是这篇从没写过的新主题才用 mode=exist。`
+  return `这几块不是新东西，是在《${note.title}》已有的内容上往下说一层。单独码成新块，会出现两块讲同一批词，读的人还得自己拼。
+
+${rows.join('\n')}
+
+两种改法，按内容定：
+- 原块已经说到同一批词，新块只是补英文全称、别名（ATT 也叫 ATET）、中文叫法、更白的一句解释 → mode=edit + op=replace，blockId 填上面那个 id，把补的东西写进**原来那几条里**（例：把 \`ATE = E[Y(1) − Y(0)]，对全人群平均\` 改成 \`ATE（average treatment effect，平均处理效应）= E[Y(1) − Y(0)]，对全人群平均\`）。清单类的块只给 items，别的字段不填就照原样留着。
+- 原块确实装不下（是它没提过的新术语、新维度）→ mode=edit + op=insert，afterBlockId 填上面那个 id，紧跟在这一块之后。
+
+两种情况都别用 mode=exist 再追加一块到段尾，也别把原块那几条重新列一遍。`
+}
+
+// 同一批术语被拆成两块写：原块那几条已经讲过 ATE/ATT/CATE，新块又列一遍「术语表」。
+// 整块相似度会被新加的那几条稀释（4 条里只有 3 条是旧的，dice 掉到一半以下），
+// 所以这里按「条目命中几条」来判：≥2 条讲的是同一批词，才说明它是原块的另一种排法
+function itemOverlap(list, note) {
+  const olds = (note?.blocks || []).filter((b) => b.type !== 'heading')
+  const out = []
+  list.forEach((b, i) => {
+    const mine = (arr(b.items).length ? arr(b.items) : [b.question, b.text]).map(str).filter((t) => t.length >= 4)
+    if (mine.length < 2) return
+    for (const o of olds) {
+      if (o.id === b.id) continue
+      const theirs = (arr(o.items).length ? arr(o.items) : [o.term, o.text, o.question]).map(str).filter(Boolean)
+      if (!theirs.length) continue
+      const theirAbbr = abbrOf(o)
+      let hit = 0
+      for (const t of mine) {
+        const f = flatOf({ text: t })
+        if (!f) continue
+        const shared = [...abbrOf({ text: t })].some((a) => theirAbbr.has(a))
+        if (shared || theirs.some((x) => pairScore(f, flatOf({ text: x })) > 0.55)) hit++
+      }
+      if (hit >= 2) {
+        out.push({ i, block: b, old: o, hit })
+        break
+      }
+    }
+  })
+  return out
+}
+
+// 模型没被判重拦住时，至少让用户在面板上看见「这几条原块里已经有了」。
+// 独立成一函数是因为改块那一路也要用：往原块后面 insert 一块术语表，同样该提这句
+export function overlapChecks(blocks, note) {
+  if (!note) return []
+  return itemOverlap(arr(blocks), note).map((x) => ({
+    level: 'warn',
+    text: `N${x.i + 1} 里有 ${x.hit} 条跟这篇已有的「${labelOf(x.old)}」讲的是同一批词——这几条该补进那一块（op=replace 改它的 items），不要另起一块再列一遍。`,
+  }))
 }
 
 /**
@@ -197,6 +245,9 @@ export function writeChecks(blocks, { note = null, soft = [] } = {}) {
       text: `N${x.i + 1} 跟${where}已有的内容部分重叠${x.why ? `（${x.why}）` : ''}，多半该并进那一块而不是在旁边再加一块。`,
     })
   }
+
+  // 模型没被判重拦住时，至少让用户在面板上看见「这几条原块里已经有了」
+  out.push(...overlapChecks(list, note))
 
   const wrong = list.filter((b) => {
     const sec = b.section || 'core'

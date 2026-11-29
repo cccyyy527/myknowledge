@@ -236,8 +236,42 @@ const reviseSystem = (allowSplit, outside, thinking) =>
 // 轮数给足：一篇笔记动十来处很正常；给不够它就会半途收工
 const MAX_REVISE_ROUNDS = 24
 
+// 只读工具：不改进度，但改之前必须先调过其中一个（见 runReviseTool 的「先查再动」）
+const READ_TOOLS = new Set(['find', 'read_block'])
+
 function reviseTools(allowSplit) {
   const list = [
+    {
+      type: 'function',
+      function: {
+        name: 'find',
+        description:
+          '在这篇笔记里搜一段文字，回报它出现在哪几块、哪一行。判「这个概念/这句话这篇里讲过没有」只能靠它 —— 开场那份快照是原样的，改过几轮之后就不准了，别凭记忆判断。改之前先搜：搜到了就是讲过了，该 patch_block 补进原来那句，不是新开一块。',
+        parameters: {
+          type: 'object',
+          properties: {
+            q: {
+              type: 'string',
+              description: '要搜的词：缩写、术语、半句话都行。越短搜得越全；搜缩写和它的中文叫法各搜一次',
+            },
+          },
+          required: ['q'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'read_block',
+        description:
+          '把一块的现状列出来：字段按 [正文] / [第 2 条] / [第 1 行·左] 分好，带前后各一块的开头。patch_block 的 old 就照它抄。改过一块之后想确认改动落没落对、前后接不接得上，用它。',
+        parameters: {
+          type: 'object',
+          properties: { id: { type: 'string', description: '块 id，原样引用给出来的那个' } },
+          required: ['id'],
+        },
+      },
+    },
     {
       type: 'function',
       function: {
@@ -294,7 +328,7 @@ function reviseTools(allowSplit) {
       function: {
         name: 'add_block',
         description:
-          '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。调之前先想清楚 adds —— 这块让读者多知道了什么**新**事？想不出来，就说明它该是 patch_block 并进已有的那一块，不是新块。术语全称 / 别名 / 读法 / 换种写法重列这类补充，一律不算新增。',
+          '新增一块：补空掉的小节、放拆分出来的后半段、补库外知识。调之前先 find 一遍你要写的东西（缩写 + 中文叫法各搜一次）—— 搜到了就别加，用 patch_block 补进原来那句。然后再想 adds：这块让读者多知道了什么**新**事？想不出来，就说明它该并进已有的那一块。术语全称 / 别名 / 读法 / 换种写法重列这类补充，一律不算新增。',
         parameters: {
           type: 'object',
           properties: {
@@ -433,6 +467,77 @@ export const blockDump = (b) => {
   return [`type: ${str(b?.type) || '?'}`, ...ls.map((l) => `[${l.label}] ${l.text}`)].join('\n')
 }
 
+/* ---------- find：让它自己去查，而不是等程序把答案摆到眼前 ---------- */
+
+// 搜的时候抹掉空白和加粗记号：模型记不准自己当初打的是全角空格还是 `**ATE**`
+const findKey = (s) => str(s).replace(/[\s*_`]/g, '').toLowerCase()
+
+// 命中片段：以命中处为中心截一段，两头切断的地方补省略号
+const clipHit = (line, at) => {
+  const n = 56
+  if (line.length <= n) return line
+  const s = Math.max(0, Math.min(at - 18, line.length - n))
+  return `${s > 0 ? '…' : ''}${line.slice(s, s + n)}${s + n < line.length ? '…' : ''}`
+}
+
+// 「这篇里提过没提过」：以「行」为单位找，命中就带上是哪一块的哪一行 ——
+// 下一步要 patch_block 时 old 就能直接抄这一行，不用再 read_block 一遍
+function findHits(plan, q, limit = 8) {
+  const word = str(q).trim()
+  const key = findKey(word)
+  if (key.length < 2) return { hits: [], more: 0 }
+  // 纯缩写按词边界算强命中：搜 ATE 时 `**ATE**：` 是强命中，`estimate` 里的 ate 只是弱命中。
+  // 弱的照样列出来（宁可让它看见「旁边还有这句」，也不要因为漏搜而重写一遍），但排在后面
+  const strongRe = /^[A-Za-z0-9]+$/.test(word)
+    ? new RegExp(`(^|[^A-Za-z0-9])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Za-z0-9]|$)`, 'i')
+    : null
+  const hits = []
+  for (const e of arr(plan)) {
+    if (!e.block) continue
+    for (const l of blockLines(e.block)) {
+      const at = findKey(l.text).indexOf(key)
+      if (at < 0) continue
+      hits.push({ e, label: l.label, line: l.text, at, strong: strongRe ? strongRe.test(l.text) : false })
+    }
+  }
+  // 一行都对不上：可能是跨字段、或被换行拆开了，退回块级 —— 只报块和首句，不报行
+  if (!hits.length)
+    for (const e of arr(plan)) {
+      if (!e.block) continue
+      if (findKey(blockText(e.block)).includes(key))
+        hits.push({ e, label: '', line: gistOf(e.block), at: 0, strong: true })
+    }
+  hits.sort((a, b) => (b.strong ? 1 : 0) - (a.strong ? 1 : 0))
+  return { hits: hits.slice(0, limit), more: Math.max(0, hits.length - limit) }
+}
+
+// 搜不到也是一条信息：告诉它「这是新的」，但把「先确认别名」这一步一并说掉，
+// 免得它把「搜 ATE 没搜到」当成「这篇没讲 ATE」而新开一块
+const findText = (plan, q) => {
+  const word = str(q).trim()
+  const { hits, more } = findHits(plan, q)
+  if (!hits.length)
+    return reply(
+      `这篇里没有「${word}」。\n` +
+        `先别当成「可以写」—— 换个叫法再搜一次：英文全名、中文叫法、缩写、或者它所在那句话里的别的词。` +
+        `都搜不到才是真没有。要是你本来只想把某个全称补进某句，那搜那个缩写，别搜全称。`,
+      `🔍 没搜到（${word}）`,
+    )
+  return reply(
+    `「${word}」找到 ${hits.length + more} 处：\n` +
+      hits
+        .map(
+          (h) =>
+            `- ${h.e.id} [${secTitle(h.e.section)}]${h.label ? ` [${h.label}]` : ''} ${clipHit(h.line, h.at)}`,
+        )
+        .join('\n') +
+      (more ? `\n（还有 ${more} 处没列出来 —— 搜得更具体一点能缩小范围，但这些也说明它早就讲过了）` : '') +
+      `\n改其中某一处就直接 patch_block，old 抄上面那一行里的一截；要看整块用 read_block。` +
+      `要在别处再讲一遍这件事之前，先看一眼上面这些和你要写的是不是同一件。`,
+    `🔍 找到 ${hits.length + more} 处`,
+  )
+}
+
 // 精确匹配优先。抄错空白是模型最常见的失败：多打一个空格、少打一个换行都会对不上，
 // 所以退一步做「抹掉空白再比」—— 两个方向一次容掉。只在恰好一处命中时才认，
 // 对不上就报错回原文，绝不猜着改
@@ -542,6 +647,47 @@ function runReviseTool(ctx, name, raw) {
   const ids = () => plan.map((e) => e.id).join('、') || '（这一篇没有块）'
   const noSuch = () => reply(`没有 id 为「${id}」的块，这一下没生效。现有块 id：${ids()}`, '⚠ 找不到块')
 
+  // 改一块记一次：同一块一轮被改三回，后改会覆盖前改，模型自己看不出这件事
+  const touch = (bid) => {
+    ctx.touch = ctx.touch || {}
+    const n = (ctx.touch[bid] = (ctx.touch[bid] || 0) + 1)
+    ctx.wrote?.add(bid)
+    return n > 1 ? `（${bid} 这一轮已经改过 ${n} 次，这次是在上一次的结果上改的）` : ''
+  }
+
+  if (name === 'find') {
+    ctx.reads = (ctx.reads || 0) + 1
+    return findText(plan, str(args.q).trim())
+  }
+
+  if (name === 'read_block') {
+    if (at < 0)
+      return reply(
+        `没有 id 为「${id}」的块。现有块 id：${ids()}。想按内容找就用 find { q: "..." }。`,
+        '⚠ 找不到块',
+      )
+    ctx.reads = (ctx.reads || 0) + 1
+    const n = (ctx.touch || {})[id] || 0
+    return reply(
+      `现在这一带：\n${nearby(plan, id)}` +
+        (n > 1 ? `\n（${id} 这一轮已经改过 ${n} 次了，别在同一个地方来回改）` : ''),
+      `📖 读 ${id}`,
+    )
+  }
+
+  // 先查再动：它看不到渲染后的整篇，「这件事讲没讲过」只能靠查。
+  // 这条不是走流程 —— 跳过查就会把同一批概念在第二处再写一遍，而它自己发现不了
+  if (!ctx.reads && (ctx.readBounced || 0) < 2 && name !== 'finish_revision') {
+    ctx.readBounced = (ctx.readBounced || 0) + 1
+    return reply(
+      `先别动手：这一轮你还没查过现状。动手前先弄清两件事 ——\n` +
+        `1. 要改的那块现在长什么样：read_block { id: "${at >= 0 ? id : '块 id'}" }\n` +
+        `2. 这件事这篇里讲没讲过、在哪一块：find { q: "你要动/要写的那个词" }（缩写和中文叫法各搜一次）\n` +
+        `查完再动。这一下没生效。`,
+      '⚠ 先查再改',
+    )
+  }
+
   if (name === 'finish_revision') {
     // 合并只做了一半：内容并进了新块，被并的那块还留着 —— 交差之后预览里就是两遍。
     // 规则手册里写了「合并 = 1 块改写 + N−1 次 drop_block」，但没人核对，这里核对。
@@ -552,7 +698,8 @@ function runReviseTool(ctx, name, raw) {
       return reply(halfMergeText(ds), '⚠ 合并没做完')
     }
     if (ds.length) {
-      const tail = `这一篇还有 ${ds.map((d) => `${d.b.id}/${d.a.id}`).join('、')} 在讲同一批条目，没并完。`
+      // 放过第二次之后还是没并完：把该敲的那条命令写进结论里，别只留一句「没并完」
+      const tail = `这一篇还有 ${ds.map((d) => `${d.b.id} 和 ${d.a.id}`).join('、')} 在讲同一批条目，没并完（${ds.map((d) => (d.dropOnly.length ? `把 ${d.b.id} 独有的「${namesOf(d.dropOnly)}」并进 ${d.a.id}` : `${d.b.id} 没有独有内容`)).join('；')}，然后 drop_block 掉 b）。`
       ctx.advice = [str(args.advice).trim(), tail].filter(Boolean).join(' ')
     } else ctx.advice = str(args.advice).trim()
     ctx.title = stripMark(args.title)
@@ -598,9 +745,9 @@ function runReviseTool(ctx, name, raw) {
     e.block = got.block
     e.section = got.section
     if (args.outside === true) e.outside = true
-    ctx.wrote?.add(e.id)
+    const again = touch(e.id)
     return reply(
-      `已改写 ${e.id}。${dupWarn(plan, ctx.wrote, e.id)}现在这一带：\n${nearby(plan, e.id)}`,
+      `已改写 ${e.id}。${again}${dupWarn(plan, ctx.wrote, e.id)}现在这一带：\n${nearby(plan, e.id)}`,
       `✏ 改写一块（${TYPE_NAME[got.block.type] || got.block.type}）`,
     )
   }
@@ -679,9 +826,9 @@ function runReviseTool(ctx, name, raw) {
       e.op = 'replace'
     }
     e.block = ok.block
-    ctx.wrote?.add(e.id)
+    const again = touch(e.id)
     return reply(
-      `已改 ${e.id} 的「${hit.label}」${span.loose ? '（原文空白对不上，按宽松匹配折中认了）' : ''}。${dupWarn(plan, ctx.wrote, e.id)}这块现在长这样：\n${blockDump(e.block)}`,
+      `已改 ${e.id} 的「${hit.label}」${span.loose ? '（原文空白对不上，按宽松匹配折中认了）' : ''}。${again}${dupWarn(plan, ctx.wrote, e.id)}这块现在长这样：\n${blockDump(e.block)}`,
       `✎ 补一句（${e.id}）`,
     )
   }
@@ -706,7 +853,7 @@ function runReviseTool(ctx, name, raw) {
       outside: args.outside === true,
     }
     insertPlanned(plan, e, str(args.after).trim())
-    ctx.wrote?.add(e.id)
+    touch(e.id)
     return reply(
       `已在「${secTitle(e.section)}」加了 1 块，临时 id 是 ${e.id}（后面还要动它就用这个 id）。${dupWarn(plan, ctx.wrote, e.id)}现在这一带：\n${nearby(plan, e.id)}`,
       `➕ 新增一块 → ${secTitle(e.section)}`,
@@ -837,7 +984,14 @@ const termOverlap = (x, y) => {
   const hitY = gy.filter((k) => hasTerm(lx, k))
   const shared = Math.max(hitX.length, hitY.length)
   const cover = Math.max(hitX.length / gx.length, hitY.length / gy.length)
-  if (shared < 2 || cover < 0.6) return null
+  // 3 条以上同名的术语条目已经够定案：同一篇里两张表都在定义 ATE/ATT/CATE，
+  // 不会有第二种解释。再按覆盖率卡就会漏掉「表里另外半数是正文没讲的新概念」这种
+  // 半边重复 —— 那正是该合并的那一半
+  if (shared < 2 || (shared < 3 && cover < 0.6)) return null
+  // 术语层面看不出谁的正文更全，但**每行平均字数**看得出来：「ATE：average treatment
+  // effect」是压缩过的复述，「ATE（…）= E[…]，对全人群平均，用于…」才是正文。
+  // 不能用整块字数比 —— 表里条目多，字数自然多，会把该删的那块判成保留方
+  const per = (b) => blockText(b).length / (linesOf(b).length || 1)
   return {
     onlyX: gx.filter((k) => !hitX.includes(k)),
     onlyY: gy.filter((k) => !hitY.includes(k)),
@@ -847,9 +1001,7 @@ const termOverlap = (x, y) => {
     cover,
     totalX: gx.length,
     totalY: gy.length,
-    // 术语层面看不出谁的正文更全（一边只是「术语：全名」，一边是「术语（全名）= 公式 + 用法」），
-    // 按整块字数留多的那块：正文全的那块当保留方，另一块的独有术语并进去
-    preferFirst: blockText(x).length >= blockText(y).length,
+    preferFirst: per(x) >= per(y),
   }
 }
 
@@ -929,8 +1081,11 @@ const halfMergeText = (ds) =>
 // 术语后面先跟括号、全名之后才是等号；只认冒号形态会把这类整块判成普通列表
 const TERM_LINE =
   /^(?:\*\*|__)?(?:([A-Z][A-Z0-9]{1,6})|([\u4e00-\u9fa5]{2,5}))(?:\*\*|__)?\s*[：:=]\s*(?:\*\*|__)?[a-zA-Z]/
+// 括号里可以很长：`CATE（conditional average treatment effect，条件平均处理效应，
+// 业务里也叫异质性处理效应 HTE）= …` 这一段括号 62 个字，卡 60 就把这行判成普通条目，
+// 整块的术语表解析因此少一条 —— 台账少一条，模型就以为这个概念还没讲过、又写一遍
 const TERM_PAREN =
-  /^(?:\*\*|__)?([A-Z][A-Z0-9]{1,6})(?:\*\*|__)?\s*[（(][a-zA-Z][^）)]{2,60}[）)]\s*[=＝]/
+  /^(?:\*\*|__)?([A-Z][A-Z0-9]{1,6})(?:\*\*|__)?\s*[（(][a-zA-Z][^）)]{2,90}[）)]\s*[=＝]/
 
 // 只去掉「列表符号 + 空格」：`**ATE**：…` 开头那个 `*` 是加粗不是列表符号，
 // 一起吃掉会让 TERM_LINE 的 `(?:\*\*|__)?` 前缀永远对不上
@@ -980,7 +1135,8 @@ export function glossaryOf(block) {
 
 // 「这段文字里提过没提过这个东西」要找边界，`flatOf` 却把标点空白全抹了 ——
 // `用 the ATE 估计` 会被抹成 `用theATE估计`，缩写两侧全是字母，永远判不中。
-// 所以判术语只在原文上做：保留分隔，只去掉会干扰边界的 markdown 星号
+// 所以判术语只在原文上做：保留分隔，也保留 `**`（判断「当术语在提」要用到它）。
+// 加粗星号不是字母数字，英文缩写那条边界判据照样成立
 const looseOf = (b) =>
   [
     b?.text,
@@ -996,13 +1152,18 @@ const looseOf = (b) =>
   ]
     .filter(Boolean)
     .join('\n')
-    .replace(/\*\*|__/g, '')
 
-// 英文缩写看两侧有没有紧贴字母数字；中文词没有词边界，抹掉空白后看包含
-const hasTerm = (loose, term) =>
-  /^[A-Za-z0-9]+$/.test(term)
-    ? new RegExp(`(^|[^A-Za-z0-9])${term}([^A-Za-z0-9]|$)`).test(loose)
-    : loose.replace(/\s+/g, '').includes(term)
+// 英文缩写看两侧有没有紧贴字母数字；中文词没有词边界，得看它是不是「当术语在提」：
+// 加粗、后面跟冒号/括号/等号、或者被引号括起来。
+// 只判包含会把常用词算成术语 —— 正文里「被处理的人」「处理组」到处都是，一旦
+// `处理` 算作「讲过了」，台账就在骗模型：它以为这个概念已经交代过，于是把真正
+// 那条定义删掉或跳过。宁可漏认「提过一次」，也不能错认「讲过了」
+const hasTerm = (loose, term) => {
+  if (/^[A-Za-z0-9]+$/.test(term))
+    return new RegExp(`(^|[^A-Za-z0-9])${term}([^A-Za-z0-9]|$)`).test(loose)
+  const t = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(\\*\\*|__|「)${t}(\\*\\*|__|」|\\s*[：:（(=＝])`).test(loose)
+}
 
 export function glossaryTargets(plan, block, exceptId = '') {
   const terms = glossaryOf(block)
@@ -1046,16 +1207,19 @@ function ledgerTerms(plan) {
   return [...set]
 }
 
-// 模型每一步只看得到「工具结果」这一条消息，看不到全篇。所以每条工具结果后面都挂这份台账：
-// 它写第三块时，前两块讲过什么得摆在眼前 —— 不能指望它自己拿几千 token 的 JSON 去推理。
-// 这也是判据只当兜底的原因：让它在写之前就看见，比写完再抓一遍可靠一个量级
+// 模型每一步只看得到「工具结果」这一条消息，看不到全篇。所以每条工具结果后面都挂这份目录：
+// 它写第三块时，前两块讲的是什么得摆在眼前。
+//
+// 但这里只有首句 —— 它是「索引」不是「全文」，判「这件事讲没讲过」得用 find 精确查。
+// 早先这几行被当成判据用，于是「目录里没列到」= 「没讲过」，模型据此又写一遍。
+// 现在把话说清：目录负责让你知道有哪几块，find 负责确认细节
 function ledger(plan) {
   const live = arr(plan).filter((e) => e.block && e.block.type !== 'heading')
   const terms = ledgerTerms(plan)
   const shown = terms.slice(0, 20)
   return [
-    `【这篇已经讲过什么】（程序算的台账；列在这里的都是已经有的，别再讲一遍）`,
-    `术语：${shown.length ? shown.join('、') + (terms.length > 20 ? ' 等' : '') : '还没有成型术语'}`,
+    `【这篇现有块·目录】只看得到首句。判「这件事讲没讲过」用 find { q }，别拿这份目录当全文`,
+    `术语（已经列在下面的都是讲过的，别再列一遍）：${shown.length ? shown.join('、') + (terms.length > 20 ? ' 等' : '') : '还没有成型术语'}`,
     ...live.slice(0, 24).map((e) => `- ${e.id} [${secTitle(e.section)}] ${gistOf(e.block)}`),
   ].join('\n')
 }
@@ -1206,6 +1370,9 @@ ${JSON.stringify(cur)}
     seq: 0,
     wrote: new Set(),
     dupBounced: 0,
+    touch: {},
+    reads: 0,
+    readBounced: 0,
   }
   const tools = reviseTools(allowSplit)
   let fellBack = false
@@ -1263,9 +1430,13 @@ ${JSON.stringify(cur)}
       }
       const out = runReviseTool(ctx, c.function.name, args)
       if (onStep && out.summary) onStep(out.summary)
-      // 每条工具结果后面都挂上台账：这是它在多轮里唯一能「回头看全篇」的地方。
-      // 交差之后不用挂 —— 那一轮已经结束了
-      const body = ctx.done ? out.content : `${out.content}\n\n${ledger(ctx.plan)}`
+      // 改动类的结果后面挂目录：这是它多轮里唯一能「回头看全篇」的地方。
+      // 查的结果不挂 —— 查就是要精确答案，再糊上一份目录只会把它要看的那个片段淹掉。
+      // 交差之后也不用挂，那一轮已经结束了
+      const body =
+        ctx.done || READ_TOOLS.has(c.function.name)
+          ? out.content
+          : `${out.content}\n\n${ledger(ctx.plan)}`
       thread.push({ role: 'tool', tool_call_id: c.id, content: body })
     }
   }
